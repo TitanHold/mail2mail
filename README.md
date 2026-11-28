@@ -350,22 +350,33 @@ Key JMAP Capabilities:
 
 ### 6) Model Context Protocol (MCP) Server for AI Agents (`mail2mail mcp` or `mail2mcp.py`)
 
-`mail2mail` includes a built-in [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server allowing LLM agents (Claude Desktop, Cursor, Google Antigravity, AutoGPT) to inspect, classify, convert, audit, and split mailbox archives over standard JSON-RPC 2.0 stdio.
+`mail2mail` includes a built-in policy-gated [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server allowing LLM agents (Claude Desktop, Cursor, Google Antigravity, AutoGPT) to inspect, classify, convert, audit, and split mailbox archives over standard JSON-RPC 2.0 stdio (**5 total tools: `3` read-only + `2` mutating**).
 
-#### Exposed Agent Tools:
-1. **`mail2mail_info`**: Inspects platform, Python version, and Outlook COM availability.
-2. **`mail2mail_sniff`**: Classifies 15+ email archive formats via magic bytes.
-3. **`mail2mail_convert`**: Converts mailboxes between EML, MBOX, and PST (with graceful cross-platform handling).
-4. **`mail2mail_audit`**: Forensic auditing: calculates SHA-256 Merkle root, applies Bates stamping, and exports CSV manifests.
-5. **`mail2mail_split`**: Splits large mailboxes by size or year into chunked volumes.
+#### Policy Modes & `-32003` Safety Gating
+- **Default (`ReadOnlyOnly`)**: All **3 read-only tools** execute freely. Disk-writing tools (`mail2mail_convert`, `mail2mail_split`) and `mail2mail_audit` with `output_csv` are **refused with JSON-RPC error `-32003` (`SAFETY REFUSAL`)**.
+- **`--dry-run-only` (`DryRunOnly`)**: Permits `dry_run: true` previews while denying all live disk writes (`-32003`); takes fail-safer precedence over `--allow-mutating`.
+- **`--allow-mutating` (`AllowMutating`)**: Permits disk-writing tools/flags only when `confirm_destructive: true` is passed explicitly (otherwise returns `-32003`).
+
+#### Exposed Agent Tools (`3` Read-Only + `2` Mutating):
+- **Read-Only (`3`)**:
+  1. **`mail2mail_info`**: Inspects platform, Python version, and Outlook COM availability.
+  2. **`mail2mail_sniff`**: Classifies 15+ email archive formats via magic bytes.
+  3. **`mail2mail_audit`**: Forensic auditing: calculates SHA-256 Merkle root and Bates metadata (optional `output_csv` export writes to disk and requires `--allow-mutating` + `confirm_destructive: true`).
+- **Mutating / Disk-Writing (`2`, `-32003` under `ReadOnlyOnly`; require `--allow-mutating` + `confirm_destructive: true`)**:
+  4. **`mail2mail_convert`**: Converts mailboxes between EML, MBOX, and PST (with graceful cross-platform handling).
+  5. **`mail2mail_split`**: Splits large mailboxes by size or year into chunked volumes.
 
 #### Running the MCP Server:
 ```bash
-# Run stdio MCP server for agent clients
+# Run stdio MCP server (default: ReadOnlyOnly; -32003 on disk writes)
 mail2mail mcp
-
-# Or via dedicated script
 python mail2mcp.py
+
+# Preview-only mode (allows dry_run=true previews, blocks live writes with -32003)
+python mail2mcp.py --dry-run-only
+
+# Enable disk-writing tools (requires confirm_destructive=true per mutating call)
+python mail2mcp.py --allow-mutating
 
 # Inspect tool JSON schemas
 mail2mail mcp --tools

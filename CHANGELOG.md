@@ -3,11 +3,14 @@
 All notable changes to `mail2mail` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
-and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+and releases follow **GUAP Policy G10** (`YYYY.MM.DD-<h4 >` Git tags; PEP 440 / CalVer release metadata).
 
 ---
 
 ## [Unreleased]
+
+### Added & Changed
+- **Automated Security Scanning, Policy G10 Releases & MCP Policy Hardening**: Added `.github/workflows/codeql.yml` (CodeQL static analysis for Python and GitHub Actions), aligned `.github/workflows/release.yml` to Policy G10 (`YYYY.MM.DD-<h4 >`) tags with protected `release-approval` environments, and enforced default `ReadOnlyOnly` (`-32003`) / `--dry-run-only` / `--allow-mutating` + `confirm_destructive` policy gates across all 5 MCP tools (`3` read-only + `2` mutating).
 
 ### Fixed
 - **Sample PST fixtures are now documented honestly.** The three files in `samples/pst/` are

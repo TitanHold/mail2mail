@@ -129,7 +129,7 @@ timestamp,status,source_file,source_folder,target_location,message_id,subject,da
 
 ## 5. Automated Cross-Testing Execution
 
-In `mail2mail`'s test suite, [`tests/test_cross_compatibility.py`](tests/test_cross_compatibility.py) automates:
+In `mail2mail`'s test suite, [`tests/test_cross_compatibility.py`](../tests/test_cross_compatibility.py) automates:
 1. **Differential Output Test**: Runs both tools against identical synthetic mailboxes and asserts identical output counts, folder structures, and SHA-256 hashes.
 2. **Round-Trip Test**: `mail2mail` (MBOX $\to$ EML) $\to$ `mail2rust` (EML $\to$ MBOX) $\to$ `mail2mail` (MBOX $\to$ EML). Asserts byte and header fidelity.
 3. **State Cache Hand-Off Test**: Runs Pass 1 in Python, adds new emails, runs Pass 2 in Rust, and asserts Rust exports only the new emails. Runs the reverse sequence as well.
