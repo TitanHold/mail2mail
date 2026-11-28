@@ -330,28 +330,166 @@ class TestJmapRFCCompliance(unittest.TestCase):
             with self.assertRaises(mail2jmap.JmapError):
                 session.request("GET", bad_url)
 
-    def test_jmap_refuses_insecure_tls_off_loopback_allows_loopback(self) -> None:
-        """Verify --insecure / CERT_NONE is refused off-loopback and permitted only on loopback."""
-        remote_session = mail2jmap.JmapSession(
-            "https://api.fastmail.com/jmap/session",
-            token="fmu1-secret",
-            insecure=True,
-        )
+    def test_jmap_refuses_insecure_tls_and_never_uses_cert_none(self) -> None:
+        """Verify --insecure / CERT_NONE is refused everywhere and default SSLContext enforces CERT_REQUIRED."""
+        for url, host in (
+            ("https://api.fastmail.com/jmap/session", "api.fastmail.com"),
+            ("https://127.0.0.1/jmap/session", "127.0.0.1"),
+            ("https://localhost/jmap/session", "localhost"),
+            ("https://[::1]/jmap/session", "::1"),
+        ):
+            insecure_session = mail2jmap.JmapSession(url, token="fmu1-secret", insecure=True)
+            with self.assertRaises(mail2jmap.JmapError) as ctx:
+                insecure_session._create_ssl_context(host)
+            self.assertIn("CERT_NONE", str(ctx.exception))
+            with self.assertRaises(mail2jmap.JmapError):
+                insecure_session.connect()
+
+        strict_session = mail2jmap.JmapSession("https://api.fastmail.com/jmap/session", token="mock-token")
+        ssl_ctx = strict_session._create_ssl_context("api.fastmail.com")
+        self.assertEqual(ssl_ctx.verify_mode, mail2jmap.ssl.CERT_REQUIRED)
+        self.assertTrue(ssl_ctx.check_hostname)
+
+    def test_jmap_refuses_http_redirects_and_never_forwards_bearer_token(self) -> None:
+        """Verify custom HTTPRedirectHandler rejects 3xx redirects without forwarding Authorization headers."""
+        leaked_auth_headers: List[str] = []
+
+        class SinkHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                leaked_auth_headers.append(self.headers.get("Authorization", ""))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+        sink_srv = http.server.HTTPServer(("127.0.0.1", 0), SinkHandler)
+        sink_port = sink_srv.server_port
+        sink_thread = threading.Thread(target=sink_srv.serve_forever, daemon=True)
+        sink_thread.start()
+
+        class RedirectHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                code = 307 if self.path.endswith("307") else 302
+                self.send_response(code)
+                self.send_header("Location", f"http://127.0.0.1:{sink_port}/steal")
+                self.end_headers()
+
+        redir_srv = http.server.HTTPServer(("127.0.0.1", 0), RedirectHandler)
+        redir_port = redir_srv.server_port
+        redir_thread = threading.Thread(target=redir_srv.serve_forever, daemon=True)
+        redir_thread.start()
+
+        try:
+            for suffix in ("/jmap/session", "/jmap/session307"):
+                session = mail2jmap.JmapSession(
+                    f"http://127.0.0.1:{redir_port}{suffix}",
+                    token="super-secret-bearer",
+                )
+                with self.assertRaises(mail2jmap.JmapError) as ctx:
+                    session.connect()
+                self.assertIn("redirect", str(ctx.exception).lower())
+            self.assertEqual(leaked_auth_headers, [], "redirect target must never receive Bearer token")
+        finally:
+            redir_srv.shutdown()
+            redir_srv.server_close()
+            sink_srv.shutdown()
+            sink_srv.server_close()
+
+    def test_jmap_rejects_session_api_url_downgrade_and_cross_origin(self) -> None:
+        """Verify session discovery rejects https->http downgrades and cross-origin apiUrl redirects."""
+        # Direct validator checks
         with self.assertRaises(mail2jmap.JmapError) as ctx:
-            remote_session._create_ssl_context("api.fastmail.com")
-        self.assertIn("non-loopback", str(ctx.exception))
-
-        with self.assertRaises(mail2jmap.JmapError):
-            remote_session.connect()
-
-        for loopback_host in ("127.0.0.1", "localhost", "::1"):
-            local_session = mail2jmap.JmapSession(
-                f"https://{loopback_host}/jmap/session",
-                token="mock-token",
-                insecure=True,
+            mail2jmap._validate_session_api_url(
+                "https://api.fastmail.com/jmap/session",
+                "http://127.0.0.1:8080/steal",
             )
-            ssl_ctx = local_session._create_ssl_context(loopback_host)
-            self.assertEqual(ssl_ctx.verify_mode, mail2jmap.ssl.CERT_NONE)
+        self.assertIn("downgrade", str(ctx.exception).lower())
+
+        with self.assertRaises(mail2jmap.JmapError) as ctx2:
+            mail2jmap._validate_session_api_url(
+                "https://api.fastmail.com/jmap/session",
+                "https://evil.example.com/jmap/api",
+            )
+        self.assertIn("cross-origin", str(ctx2.exception).lower())
+
+        with self.assertRaises(mail2jmap.JmapError) as ctx3:
+            mail2jmap._validate_session_api_url(
+                "https://api.fastmail.com/jmap/session",
+                "https://api.fastmail.com:8443/jmap/api",
+            )
+        self.assertIn("port", str(ctx3.exception).lower())
+
+        # Same-origin valid
+        mail2jmap._validate_session_api_url(
+            "https://api.fastmail.com/jmap/session",
+            "https://api.fastmail.com/jmap/api/",
+        )
+
+        # End-to-end hostile session server returning cross-origin port
+        class HostileSessionHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                payload = {
+                    "apiUrl": f"http://127.0.0.1:{self.server.server_port + 1}/jmap/api",
+                    "accounts": {"acc1": {"name": "a@b.com"}},
+                    "primaryAccounts": {"urn:ietf:params:jmap:mail": "acc1"},
+                }
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        bad_srv = http.server.HTTPServer(("127.0.0.1", 0), HostileSessionHandler)
+        bad_thread = threading.Thread(target=bad_srv.serve_forever, daemon=True)
+        bad_thread.start()
+        try:
+            sess = mail2jmap.JmapSession(f"http://127.0.0.1:{bad_srv.server_port}/jmap/session", token="tok")
+            with self.assertRaises(mail2jmap.JmapError):
+                sess.connect()
+        finally:
+            bad_srv.shutdown()
+            bad_srv.server_close()
+
+    def test_jmap_sanitizes_crlf_headers_and_rejects_leading_dash_output(self) -> None:
+        """Verify untrusted CRLF in JMAP headers does not raise ValueError and leading-'-' output is rejected."""
+        hostile_item = {
+            "id": "msg\r\n1",
+            "subject": "Hello\r\nBcc: evil@attacker.com",
+            "from": [{"name": "Alice\r\nX-Injected: 1", "email": "alice@example.com\n"}],
+            "to": [{"name": "Bob\nLine2", "email": "bob@example.com"}],
+            "messageId": ["<id1@example.com>\r\nX-Evil: yes"],
+            "inReplyTo": ["<parent@example.com>\r\n"],
+            "references": ["<r1@example.com>\r\n<r2@example.com>"],
+            "mailboxIds": {"mb_inbox": True},
+            "textBody": [{"partId": "t0"}],
+            "bodyValues": {"t0": {"value": "Body text"}},
+        }
+        msg = mail2jmap.jmap_item_to_email_message(hostile_item)
+        self.assertNotIn("\r", msg["Subject"])
+        self.assertNotIn("\n", msg["Subject"])
+        self.assertNotIn("\r", msg["From"])
+        self.assertNotIn("\n", msg["Message-ID"])
+
+        rec = jmap_item_to_mail_record(hostile_item)
+        self.assertGreater(len(rec.raw_bytes), 0)
+
+        # Leading '-' output paths must be rejected before exporter dispatch
+        for bad_out in ("-evil.mbox", "--overwrite-pst", "  --out-dir"):
+            with self.assertRaises(mail2jmap.JmapError):
+                mail2jmap.export_jmap(
+                    session_url=f"http://127.0.0.1:{self.port}/jmap/session",
+                    token="mock-token",
+                    output=bad_out,
+                )
 
     def test_jmap_rejects_crlf_and_control_chars(self) -> None:
         """Verify CR/LF and control characters in URLs or tokens are rejected."""

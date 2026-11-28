@@ -52,11 +52,70 @@ import xml.etree.ElementTree as ET
 
 MAX_ARCHIVE_ENTRY_BYTES = 64 * 1024 * 1024     # 64 MiB per archive/compressed entry
 MAX_ARCHIVE_TOTAL_BYTES = 1024 * 1024 * 1024   # 1 GiB cumulative decompressed bytes per archive
+MAX_ARCHIVE_NESTING_DEPTH = 5                  # Maximum nested archive recursion depth
 _DECOMPRESS_CHUNK_BYTES = 64 * 1024
 
 
 class ArchiveSizeLimitError(ValueError):
-    """Raised when a compressed file or archive exceeds decompressed byte safety limits."""
+    """Raised when a compressed file or archive exceeds decompressed byte or nesting safety limits."""
+
+
+def _sanitize_header_value(value) -> str:
+    """Strip CR, LF, and NUL bytes from untrusted header values to prevent EmailMessage ValueError."""
+    if value is None:
+        return ""
+    text = str(value).replace("\x00", "")
+    return re.sub(r"[\r\n]+", " ", text).strip()
+
+
+def _xml_has_prohibited_declarations(xml_bytes: bytes) -> bool:
+    """Detect <!ENTITY / <!DOCTYPE declarations across ASCII/UTF-8, UTF-16 (LE/BE), and UTF-32."""
+    lowered = xml_bytes.lower()
+    if b"<!entity" in lowered or b"<!doctype" in lowered:
+        return True
+
+    def _has_decl(text: str) -> bool:
+        t = text.lower()
+        return "<!entity" in t or "<!doctype" in t
+
+    if _has_decl(xml_bytes.decode("utf-8", errors="ignore")):
+        return True
+
+    # Strip BOM if present and also check odd-byte offsets in case of unaligned UTF-16/UTF-32
+    payload = xml_bytes
+    if payload.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        payload = payload[4:]
+    elif payload.startswith((b"\xff\xfe", b"\xfe\xff")):
+        payload = payload[2:]
+
+    for enc in ("utf-16-le", "utf-16-be"):
+        for shift in (0, 1):
+            view = payload[shift:]
+            if len(view) >= 16:
+                even_len = len(view) & ~1
+                if _has_decl(view[:even_len].decode(enc, errors="ignore")):
+                    return True
+
+    for enc in ("utf-32-le", "utf-32-be"):
+        for shift in range(4):
+            view = payload[shift:]
+            if len(view) >= 32:
+                aligned_len = len(view) & ~3
+                if _has_decl(view[:aligned_len].decode(enc, errors="ignore")):
+                    return True
+
+    return False
+
+
+def _ensure_budget(budget: Optional[List[int]]) -> List[int]:
+    return budget if budget is not None else [MAX_ARCHIVE_TOTAL_BYTES]
+
+
+def _check_archive_depth(depth: int, label: str = "archive") -> None:
+    if depth > MAX_ARCHIVE_NESTING_DEPTH:
+        raise ArchiveSizeLimitError(
+            f"Nested archive '{label}' exceeds maximum nesting depth ({MAX_ARCHIVE_NESTING_DEPTH})"
+        )
 
 
 def _read_bounded(
@@ -67,7 +126,7 @@ def _read_bounded(
 ) -> bytes:
     """Read bytes from a stream in bounded chunks without trusting declared archive header sizes."""
     buf = bytearray()
-    remaining = max_bytes
+    remaining = max(0, max_bytes)
     while True:
         to_read = min(_DECOMPRESS_CHUNK_BYTES, remaining + 1)
         chunk = fp.read(to_read)
@@ -101,29 +160,58 @@ def _read_zip_member_bounded(
 
 
 class _BoundedStream:
-    """File-like wrapper enforcing a strict cumulative decompressed byte cap on streaming reads."""
+    """File-like wrapper enforcing per-stream and optional shared cumulative byte caps on streaming reads."""
 
-    def __init__(self, stream, max_bytes: int, label: str = "stream") -> None:
+    def __init__(
+        self,
+        stream,
+        max_bytes: int,
+        label: str = "stream",
+        budget: Optional[List[int]] = None,
+        limit_kind: str = "stream",
+    ) -> None:
         self._stream = stream
         self._max_bytes = max(0, max_bytes)
         self._label = label
+        self._budget = budget
+        self._limit_kind = limit_kind
         self.bytes_read = 0
+        self.limit_error: Optional[ArchiveSizeLimitError] = None
+
+    def _effective_remaining(self) -> int:
+        rem = self._max_bytes - self.bytes_read
+        if self._budget is not None:
+            rem = min(rem, self._budget[0])
+        return max(0, rem)
 
     def _account(self, data: bytes) -> bytes:
-        self.bytes_read += len(data)
+        n = len(data)
+        if n == 0:
+            return data
+        self.bytes_read += n
         if self.bytes_read > self._max_bytes:
-            raise ArchiveSizeLimitError(
-                f"Decompressed stream '{self._label}' exceeds maximum allowed size ({self._max_bytes} bytes)"
+            err = ArchiveSizeLimitError(
+                f"Decompressed {self._limit_kind} '{self._label}' exceeds maximum allowed size ({self._max_bytes} bytes)"
             )
+            self.limit_error = err
+            raise err
+        if self._budget is not None:
+            self._budget[0] -= n
+            if self._budget[0] < 0:
+                err = ArchiveSizeLimitError(
+                    f"Decompressed archive total '{self._label}' exceeds maximum allowed size ({MAX_ARCHIVE_TOTAL_BYTES} bytes)"
+                )
+                self.limit_error = err
+                raise err
         return data
 
     def read(self, size: int = -1) -> bytes:
-        remaining = self._max_bytes - self.bytes_read
+        remaining = self._effective_remaining()
         req = (remaining + 1) if (size is None or size < 0) else min(size, remaining + 1)
         return self._account(self._stream.read(req))
 
     def readline(self, size: int = -1) -> bytes:
-        remaining = self._max_bytes - self.bytes_read
+        remaining = self._effective_remaining()
         req = (remaining + 1) if (size is None or size < 0) else min(size, remaining + 1)
         return self._account(self._stream.readline(req))
 
@@ -1243,25 +1331,45 @@ def parse_msg_bytes(data: bytes, strict: bool = False) -> Tuple[bytes, Dict[str,
                 date_str = m_date.group(1).strip()
 
         msg = EmailMessage()
-        if subject:
-            msg["Subject"] = subject
-        if sender_email or sender_name:
-            msg["From"] = email.utils.formataddr((sender_name, sender_email)) if "@" in sender_email else (sender_name or sender_email)
+        clean_subject = _sanitize_header_value(subject)
+        if clean_subject:
+            msg["Subject"] = clean_subject
+        clean_sender_name = _sanitize_header_value(sender_name)
+        clean_sender_email = _sanitize_header_value(sender_email)
+        if clean_sender_email or clean_sender_name:
+            from_val = (
+                email.utils.formataddr((clean_sender_name, clean_sender_email))
+                if "@" in clean_sender_email
+                else (clean_sender_name or clean_sender_email)
+            )
+            from_val = _sanitize_header_value(from_val)
+            if from_val:
+                msg["From"] = from_val
         elif transport_headers:
             m_from = re.search(r"(?im)^From\s*:\s*([^\r\n]+)", transport_headers)
             if m_from:
-                msg["From"] = m_from.group(1).strip()
+                from_val = _sanitize_header_value(m_from.group(1))
+                if from_val:
+                    msg["From"] = from_val
 
         if to_list:
-            msg["To"] = ", ".join(to_list)
+            to_val = _sanitize_header_value(", ".join(_sanitize_header_value(a) for a in to_list if _sanitize_header_value(a)))
+            if to_val:
+                msg["To"] = to_val
         if cc_list:
-            msg["Cc"] = ", ".join(cc_list)
+            cc_val = _sanitize_header_value(", ".join(_sanitize_header_value(a) for a in cc_list if _sanitize_header_value(a)))
+            if cc_val:
+                msg["Cc"] = cc_val
         if bcc_list:
-            msg["Bcc"] = ", ".join(bcc_list)
-        if date_str:
-            msg["Date"] = date_str
-        if msg_id:
-            msg["Message-ID"] = msg_id
+            bcc_val = _sanitize_header_value(", ".join(_sanitize_header_value(a) for a in bcc_list if _sanitize_header_value(a)))
+            if bcc_val:
+                msg["Bcc"] = bcc_val
+        clean_date = _sanitize_header_value(date_str)
+        if clean_date:
+            msg["Date"] = clean_date
+        clean_msg_id = _sanitize_header_value(msg_id)
+        if clean_msg_id:
+            msg["Message-ID"] = clean_msg_id
         msg["X-Mozilla-Status"] = flags_to_mozilla_status_hex(flags)
 
         if body_text and body_html:
@@ -1281,17 +1389,19 @@ def parse_msg_bytes(data: bytes, strict: bool = False) -> Tuple[bytes, Dict[str,
             att_data = _get_msg_prop_bin(ole, a_prefix, "3701")
             if not att_data:
                 continue
-            att_name = (
+            att_name = _sanitize_header_value(
                 _get_msg_prop_str(ole, a_prefix, "3707")
                 or _get_msg_prop_str(ole, a_prefix, "3704")
                 or "attachment.bin"
-            )
-            att_mime = _get_msg_prop_str(ole, a_prefix, "370E")
+            ) or "attachment.bin"
+            att_mime = _sanitize_header_value(_get_msg_prop_str(ole, a_prefix, "370E"))
             if not att_mime or "/" not in att_mime:
                 guessed, _ = mimetypes.guess_type(att_name)
                 att_mime = guessed or "application/octet-stream"
-            maintype, subtype = att_mime.split("/", 1)
-            att_cid = _get_msg_prop_str(ole, a_prefix, "3712").strip("<>")
+            maintype, subtype = (_sanitize_header_value(p) for p in att_mime.split("/", 1))
+            if not maintype or not subtype:
+                maintype, subtype = "application", "octet-stream"
+            att_cid = _sanitize_header_value(_get_msg_prop_str(ole, a_prefix, "3712")).strip("<>")
             if att_cid:
                 msg.add_attachment(
                     att_data,
@@ -1323,24 +1433,24 @@ def _parse_olm_addresses(elem: Optional[ET.Element]) -> List[str]:
         return []
     addrs: List[str] = []
     for addr_el in elem.findall(".//emailAddress"):
-        name = (addr_el.attrib.get("OPFContactEmailAddressName") or "").strip()
-        email_addr = (addr_el.attrib.get("OPFContactEmailAddressAddress") or "").strip()
+        name = _sanitize_header_value(addr_el.attrib.get("OPFContactEmailAddressName") or "")
+        email_addr = _sanitize_header_value(addr_el.attrib.get("OPFContactEmailAddressAddress") or "")
         if email_addr:
-            addrs.append(email.utils.formataddr((name, email_addr)))
+            addrs.append(_sanitize_header_value(email.utils.formataddr((name, email_addr))))
         elif name:
             addrs.append(name)
-    return addrs
+    return [a for a in addrs if a]
 
 
 def _parse_olm_iso_date(val: str) -> str:
-    val = (val or "").strip()
+    val = _sanitize_header_value(val or "")
     if not val:
         return ""
     try:
         dt = datetime.fromisoformat(val.replace("Z", "+00:00"))
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
-        return email.utils.format_datetime(dt)
+        return _sanitize_header_value(email.utils.format_datetime(dt))
     except Exception:
         return val
 
@@ -1349,27 +1459,29 @@ def iter_olm_records(
     zf: zipfile.ZipFile,
     base_folder_parts: Optional[List[str]] = None,
     include_deleted: bool = False,
+    _budget: Optional[List[int]] = None,
+    _depth: int = 1,
 ) -> Iterator[MailRecord]:
     """
     Iterate over all email messages inside an Outlook for Mac (.olm) ZIP archive,
     reconstructing RFC 5322 EmailMessages with HTML/plain bodies, attachments,
     folder hierarchy, and Read/Flagged status.
     """
+    _check_archive_depth(_depth, "olm")
+    budget = _ensure_budget(_budget)
     base_parts = list(base_folder_parts) if base_folder_parts else []
     namelist = zf.namelist()
     name_lookup = {n: n for n in namelist}
     name_lookup_lower = {n.lower(): n for n in namelist}
-    total_decompressed = [0]
 
     def _read_member_checked(member_name: str) -> bytes:
-        remaining = MAX_ARCHIVE_TOTAL_BYTES - total_decompressed[0]
         raw = _read_zip_member_bounded(
             zf,
             member_name,
             max_entry_bytes=MAX_ARCHIVE_ENTRY_BYTES,
-            remaining_total=remaining,
+            remaining_total=budget[0],
         )
-        total_decompressed[0] += len(raw)
+        budget[0] -= len(raw)
         return raw
 
     def _read_olm_attachment(url: str) -> Optional[bytes]:
@@ -1416,7 +1528,7 @@ def iter_olm_records(
 
         try:
             xml_bytes = _read_member_checked(member)
-            if b"<!entity" in xml_bytes.lower():
+            if _xml_has_prohibited_declarations(xml_bytes):
                 continue
             root = ET.fromstring(xml_bytes)
         except ArchiveSizeLimitError:
@@ -1430,10 +1542,10 @@ def iter_olm_records(
                 node = em_el.find(tag)
                 return (node.text or "").strip() if node is not None else ""
 
-            subject = _txt("OPFMessageCopySubject")
+            subject = _sanitize_header_value(_txt("OPFMessageCopySubject"))
             body_text = _txt("OPFMessageCopyBody")
             body_html = _txt("OPFMessageCopyHTMLBody")
-            msg_id = _txt("OPFMessageCopyMessageID")
+            msg_id = _sanitize_header_value(_txt("OPFMessageCopyMessageID"))
             date_str = _parse_olm_iso_date(
                 _txt("OPFMessageCopySentTime") or _txt("OPFMessageCopyReceivedTime")
             )
@@ -1459,15 +1571,15 @@ def iter_olm_records(
             if subject:
                 msg["Subject"] = subject
             if from_addrs:
-                msg["From"] = ", ".join(from_addrs)
+                msg["From"] = _sanitize_header_value(", ".join(from_addrs))
             if to_addrs:
-                msg["To"] = ", ".join(to_addrs)
+                msg["To"] = _sanitize_header_value(", ".join(to_addrs))
             if cc_addrs:
-                msg["Cc"] = ", ".join(cc_addrs)
+                msg["Cc"] = _sanitize_header_value(", ".join(cc_addrs))
             if bcc_addrs:
-                msg["Bcc"] = ", ".join(bcc_addrs)
+                msg["Bcc"] = _sanitize_header_value(", ".join(bcc_addrs))
             if date_str:
-                msg["Date"] = date_str
+                msg["Date"] = _sanitize_header_value(date_str)
             if msg_id:
                 msg["Message-ID"] = msg_id if msg_id.startswith("<") else f"<{msg_id}>"
             msg["X-Mozilla-Status"] = flags_to_mozilla_status_hex(flags)
@@ -1487,17 +1599,19 @@ def iter_olm_records(
                     att_data = _read_olm_attachment(att_url)
                     if att_data is None:
                         continue
-                    att_name = (
+                    att_name = _sanitize_header_value(
                         att_el.attrib.get("OPFAttachmentName")
                         or os.path.basename(att_url)
                         or "attachment.bin"
-                    )
-                    att_ctype = att_el.attrib.get("OPFAttachmentContentType") or ""
+                    ) or "attachment.bin"
+                    att_ctype = _sanitize_header_value(att_el.attrib.get("OPFAttachmentContentType") or "")
                     if "/" not in att_ctype:
                         guessed, _ = mimetypes.guess_type(att_name)
                         att_ctype = guessed or "application/octet-stream"
-                    maintype, subtype = att_ctype.split("/", 1)
-                    att_cid = (att_el.attrib.get("OPFAttachmentContentID") or "").strip("<>")
+                    maintype, subtype = (_sanitize_header_value(p) for p in att_ctype.split("/", 1))
+                    if not maintype or not subtype:
+                        maintype, subtype = "application", "octet-stream"
+                    att_cid = _sanitize_header_value(att_el.attrib.get("OPFAttachmentContentID") or "").strip("<>")
                     if att_cid:
                         msg.add_attachment(
                             att_data,
@@ -1634,40 +1748,42 @@ def iter_pst_records(
                 )
 
                 msg = EmailMessage()
-                subj = getattr(item, "Subject", "") or ""
+                subj = _sanitize_header_value(getattr(item, "Subject", "") or "")
                 if subj:
                     msg["Subject"] = subj
 
-                sender_name = getattr(item, "SenderName", "") or ""
-                sender_email = getattr(item, "SenderEmailAddress", "") or ""
+                sender_name = _sanitize_header_value(getattr(item, "SenderName", "") or "")
+                sender_email = _sanitize_header_value(getattr(item, "SenderEmailAddress", "") or "")
                 if sender_email or sender_name:
-                    msg["From"] = (
+                    from_val = _sanitize_header_value(
                         email.utils.formataddr((sender_name, sender_email))
                         if "@" in sender_email
                         else (sender_name or sender_email)
                     )
+                    if from_val:
+                        msg["From"] = from_val
 
-                to_val = getattr(item, "To", "") or ""
+                to_val = _sanitize_header_value((getattr(item, "To", "") or "").replace(";", ","))
                 if to_val:
-                    msg["To"] = to_val.replace(";", ",")
-                cc_val = getattr(item, "CC", "") or ""
+                    msg["To"] = to_val
+                cc_val = _sanitize_header_value((getattr(item, "CC", "") or "").replace(";", ","))
                 if cc_val:
-                    msg["Cc"] = cc_val.replace(";", ",")
-                bcc_val = getattr(item, "BCC", "") or ""
+                    msg["Cc"] = cc_val
+                bcc_val = _sanitize_header_value((getattr(item, "BCC", "") or "").replace(";", ","))
                 if bcc_val:
-                    msg["Bcc"] = bcc_val.replace(";", ",")
+                    msg["Bcc"] = bcc_val
 
                 dt = getattr(item, "SentOn", None) or getattr(item, "ReceivedTime", None)
                 if isinstance(dt, datetime):
                     if dt.tzinfo is None:
                         dt = dt.replace(tzinfo=timezone.utc)
-                    msg["Date"] = email.utils.format_datetime(dt)
+                    msg["Date"] = _sanitize_header_value(email.utils.format_datetime(dt))
 
                 if pa is not None:
                     try:
-                        mid = pa.GetProperty("http://schemas.microsoft.com/mapi/proptag/0x1035001F")
+                        mid = _sanitize_header_value(pa.GetProperty("http://schemas.microsoft.com/mapi/proptag/0x1035001F"))
                         if mid:
-                            msg["Message-ID"] = str(mid)
+                            msg["Message-ID"] = mid
                     except Exception:
                         pass
 
@@ -2061,22 +2177,48 @@ def _iter_records_from_bytes(
     native_msg_path: Optional[str] = None,
     parse_gmail: bool = True,
     file_mtime: Optional[float] = None,
+    _budget: Optional[List[int]] = None,
+    _depth: int = 0,
 ) -> Iterator[MailRecord]:
     low = filename.lower()
     fmt = _sniff_stream_format(data[:4096])
 
+    if low.endswith((".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz")):
+        try:
+            budget = _ensure_budget(_budget)
+            yield from iter_tar_records(
+                io.BytesIO(data),
+                folder_parts,
+                include_deleted=include_deleted,
+                parse_gmail=parse_gmail,
+                _budget=budget,
+                _depth=_depth + 1,
+            )
+            return
+        except ArchiveSizeLimitError:
+            raise
+        except Exception:
+            pass
+
     if low.endswith((".gz", ".bz2", ".xz")) or fmt in ("gz", "bz2", "xz"):
         try:
+            next_depth = _depth + 1
+            _check_archive_depth(next_depth, filename)
+            budget = _ensure_budget(_budget)
+            effective = min(MAX_ARCHIVE_ENTRY_BYTES, max(0, budget[0]))
+            limit_kind = "archive total" if budget[0] < MAX_ARCHIVE_ENTRY_BYTES else "entry"
             decomp = None
             if fmt == "gz" or low.endswith(".gz"):
                 with gzip.GzipFile(fileobj=io.BytesIO(data), mode="rb") as zfp:
-                    decomp = _read_bounded(zfp, MAX_ARCHIVE_ENTRY_BYTES, label=filename)
+                    decomp = _read_bounded(zfp, effective, label=filename, limit_kind=limit_kind)
             elif fmt == "bz2" or low.endswith(".bz2"):
                 with bz2.BZ2File(io.BytesIO(data), mode="rb") as zfp:
-                    decomp = _read_bounded(zfp, MAX_ARCHIVE_ENTRY_BYTES, label=filename)
+                    decomp = _read_bounded(zfp, effective, label=filename, limit_kind=limit_kind)
             elif fmt == "xz" or low.endswith(".xz"):
                 with lzma.LZMAFile(io.BytesIO(data), mode="rb") as zfp:
-                    decomp = _read_bounded(zfp, MAX_ARCHIVE_ENTRY_BYTES, label=filename)
+                    decomp = _read_bounded(zfp, effective, label=filename, limit_kind=limit_kind)
+            if decomp is not None:
+                budget[0] -= len(decomp)
             if decomp:
                 inner_name = os.path.splitext(filename)[0] if any(low.endswith(x) for x in (".gz", ".bz2", ".xz")) else filename
                 yield from _iter_records_from_bytes(
@@ -2088,6 +2230,8 @@ def _iter_records_from_bytes(
                     native_msg_path=native_msg_path,
                     parse_gmail=parse_gmail,
                     file_mtime=file_mtime,
+                    _budget=budget,
+                    _depth=next_depth,
                 )
                 return
         except ArchiveSizeLimitError:
@@ -2097,11 +2241,14 @@ def _iter_records_from_bytes(
 
     if low.endswith((".zip", ".olm")) or fmt == "zip":
         try:
+            budget = _ensure_budget(_budget)
             yield from iter_zip_or_olm_records(
                 io.BytesIO(data),
                 folder_parts,
                 include_deleted=include_deleted,
                 parse_gmail=parse_gmail,
+                _budget=budget,
+                _depth=_depth + 1,
             )
             return
         except ArchiveSizeLimitError:
@@ -2109,13 +2256,16 @@ def _iter_records_from_bytes(
         except Exception:
             pass
 
-    if low.endswith((".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz")) or fmt == "tar":
+    if low.endswith(".tar") or fmt == "tar":
         try:
+            budget = _ensure_budget(_budget)
             yield from iter_tar_records(
                 io.BytesIO(data),
                 folder_parts,
                 include_deleted=include_deleted,
                 parse_gmail=parse_gmail,
+                _budget=budget,
+                _depth=_depth + 1,
             )
             return
         except ArchiveSizeLimitError:
@@ -2243,17 +2393,27 @@ def iter_zip_or_olm_records(
     base_folder_parts: Optional[List[str]] = None,
     include_deleted: bool = False,
     parse_gmail: bool = True,
+    _budget: Optional[List[int]] = None,
+    _depth: int = 1,
 ) -> Iterator[MailRecord]:
     """Iterate records from a .zip or .olm archive."""
+    label = zip_path_or_fileobj if isinstance(zip_path_or_fileobj, str) else "zip"
+    _check_archive_depth(_depth, label)
+    budget = _ensure_budget(_budget)
     base_parts = list(base_folder_parts) if base_folder_parts else []
     with zipfile.ZipFile(zip_path_or_fileobj, "r") as zf:
         names = zf.namelist()
         is_olm = any("com.microsoft.__messages" in n.lower() for n in names)
         if is_olm:
-            yield from iter_olm_records(zf, base_parts, include_deleted=include_deleted)
+            yield from iter_olm_records(
+                zf,
+                base_parts,
+                include_deleted=include_deleted,
+                _budget=budget,
+                _depth=_depth,
+            )
             return
 
-        total_decompressed = 0
         for member in names:
             if member.endswith("/"):
                 continue
@@ -2274,18 +2434,14 @@ def iter_zip_or_olm_records(
             if fname.lower().endswith((".mbox", ".mbx")):
                 try:
                     with zf.open(member, "r") as fp:
-                        remaining = MAX_ARCHIVE_TOTAL_BYTES - total_decompressed
-                        bounded_fp = _BoundedStream(fp, min(MAX_ARCHIVE_ENTRY_BYTES, remaining), label=member)
-                        try:
-                            yield from iter_mbox_stream(
-                                bounded_fp,
-                                folder_parts,
-                                os.path.splitext(fname)[0],
-                                include_deleted=include_deleted,
-                                parse_gmail=parse_gmail,
-                            )
-                        finally:
-                            total_decompressed += bounded_fp.bytes_read
+                        bounded_fp = _BoundedStream(fp, MAX_ARCHIVE_ENTRY_BYTES, label=member, budget=budget)
+                        yield from iter_mbox_stream(
+                            bounded_fp,
+                            folder_parts,
+                            os.path.splitext(fname)[0],
+                            include_deleted=include_deleted,
+                            parse_gmail=parse_gmail,
+                        )
                 except ArchiveSizeLimitError:
                     raise
                 except Exception:
@@ -2293,14 +2449,13 @@ def iter_zip_or_olm_records(
                 continue
 
             try:
-                remaining = MAX_ARCHIVE_TOTAL_BYTES - total_decompressed
                 data = _read_zip_member_bounded(
                     zf,
                     member,
                     max_entry_bytes=MAX_ARCHIVE_ENTRY_BYTES,
-                    remaining_total=remaining,
+                    remaining_total=budget[0],
                 )
-                total_decompressed += len(data)
+                budget[0] -= len(data)
             except ArchiveSizeLimitError:
                 raise
             except Exception:
@@ -2315,7 +2470,27 @@ def iter_zip_or_olm_records(
                 include_deleted=include_deleted,
                 ext_flags=ext_flags,
                 parse_gmail=parse_gmail,
+                _budget=budget,
+                _depth=_depth,
             )
+
+
+def _peek_tar_compression(tar_path_or_fileobj) -> str:
+    """Detect outer compression of a TAR archive via magic bytes without trusting extensions."""
+    if isinstance(tar_path_or_fileobj, str):
+        with open(win_long_path(tar_path_or_fileobj), "rb") as fp:
+            head = fp.read(6)
+    else:
+        pos = tar_path_or_fileobj.tell()
+        head = tar_path_or_fileobj.read(6)
+        tar_path_or_fileobj.seek(pos)
+    if head.startswith(b"\x1f\x8b"):
+        return "gz"
+    if head.startswith(b"BZh"):
+        return "bz2"
+    if head.startswith(b"\xfd7zXZ\x00"):
+        return "xz"
+    return "none"
 
 
 def iter_tar_records(
@@ -2323,44 +2498,88 @@ def iter_tar_records(
     base_folder_parts: Optional[List[str]] = None,
     include_deleted: bool = False,
     parse_gmail: bool = True,
+    _budget: Optional[List[int]] = None,
+    _depth: int = 1,
 ) -> Iterator[MailRecord]:
     """Iterate records from a .tar / .tar.gz / .tgz / .tar.bz2 / .tar.xz archive."""
+    tar_label = tar_path_or_fileobj if isinstance(tar_path_or_fileobj, str) else "tar"
+    _check_archive_depth(_depth, tar_label)
+    budget = _ensure_budget(_budget)
     base_parts = list(base_folder_parts) if base_folder_parts else []
-    if isinstance(tar_path_or_fileobj, str):
-        tf = tarfile.open(win_long_path(tar_path_or_fileobj), "r:*")
-    else:
-        tf = tarfile.open(fileobj=tar_path_or_fileobj, mode="r:*")
 
-    total_decompressed = 0
-    with tf:
-        for member in tf:
-            if not member.isfile() or member.size == 0:
-                continue
-            norm = member.name.replace("\\", "/")
-            while norm.startswith("./"):
-                norm = norm[2:]
-            norm = norm.lstrip("/")
-            parts = [p for p in norm.split("/") if p and p not in (".", "..")]
-            if not parts:
-                continue
-            if any(p == "__MACOSX" or p.startswith("._") or p.lower() == "tmp" for p in parts):
-                continue
-            fname = parts[-1]
-            if fname.lower() in THUNDERBIRD_SKIP_FILES or fname.lower().endswith(THUNDERBIRD_SKIP_SUFFIXES):
-                continue
+    comp = _peek_tar_compression(tar_path_or_fileobj)
+    close_handles = []
+    bounded_outer: Optional[_BoundedStream] = None
+    outer_bounded = False
 
-            folder_parts, ext_flags = _derive_archive_member_folder_parts(norm, base_parts)
-            if ext_flags and ext_flags.get("is_deleted") and not include_deleted:
-                continue
+    try:
+        if comp in ("gz", "bz2", "xz"):
+            if isinstance(tar_path_or_fileobj, str):
+                lp = win_long_path(tar_path_or_fileobj)
+                if comp == "gz":
+                    decomp_fp = gzip.open(lp, "rb")
+                elif comp == "bz2":
+                    decomp_fp = bz2.open(lp, "rb")
+                else:
+                    decomp_fp = lzma.open(lp, "rb")
+            else:
+                if comp == "gz":
+                    decomp_fp = gzip.GzipFile(fileobj=tar_path_or_fileobj, mode="rb")
+                elif comp == "bz2":
+                    decomp_fp = bz2.BZ2File(tar_path_or_fileobj, mode="rb")
+                else:
+                    decomp_fp = lzma.LZMAFile(tar_path_or_fileobj, mode="rb")
+            close_handles.append(decomp_fp)
+            bounded_outer = _BoundedStream(
+                decomp_fp,
+                MAX_ARCHIVE_TOTAL_BYTES,
+                label=tar_label,
+                budget=budget,
+                limit_kind="archive total",
+            )
+            outer_bounded = True
+            tf = tarfile.open(fileobj=bounded_outer, mode="r|")
+        else:
+            if isinstance(tar_path_or_fileobj, str):
+                raw_fp = open(win_long_path(tar_path_or_fileobj), "rb")
+                close_handles.append(raw_fp)
+                tf = tarfile.open(fileobj=raw_fp, mode="r|")
+            else:
+                tf = tarfile.open(fileobj=tar_path_or_fileobj, mode="r|")
+        close_handles.append(tf)
 
-            if fname.lower().endswith((".mbox", ".mbx")):
-                fobj = tf.extractfile(member)
-                if fobj is not None:
-                    try:
-                        with fobj:
-                            remaining = MAX_ARCHIVE_TOTAL_BYTES - total_decompressed
-                            bounded_fp = _BoundedStream(fobj, min(MAX_ARCHIVE_ENTRY_BYTES, remaining), label=member.name)
-                            try:
+        try:
+            for member in tf:
+                if not member.isfile() or member.size == 0:
+                    continue
+                norm = member.name.replace("\\", "/")
+                while norm.startswith("./"):
+                    norm = norm[2:]
+                norm = norm.lstrip("/")
+                parts = [p for p in norm.split("/") if p and p not in (".", "..")]
+                if not parts:
+                    continue
+                if any(p == "__MACOSX" or p.startswith("._") or p.lower() == "tmp" for p in parts):
+                    continue
+                fname = parts[-1]
+                if fname.lower() in THUNDERBIRD_SKIP_FILES or fname.lower().endswith(THUNDERBIRD_SKIP_SUFFIXES):
+                    continue
+
+                folder_parts, ext_flags = _derive_archive_member_folder_parts(norm, base_parts)
+                if ext_flags and ext_flags.get("is_deleted") and not include_deleted:
+                    continue
+
+                if fname.lower().endswith((".mbox", ".mbx")):
+                    fobj = tf.extractfile(member)
+                    if fobj is not None:
+                        try:
+                            with fobj:
+                                bounded_fp = _BoundedStream(
+                                    fobj,
+                                    MAX_ARCHIVE_ENTRY_BYTES,
+                                    label=member.name,
+                                    budget=(None if outer_bounded else budget),
+                                )
                                 yield from iter_mbox_stream(
                                     bounded_fp,
                                     folder_parts,
@@ -2368,34 +2587,50 @@ def iter_tar_records(
                                     include_deleted=include_deleted,
                                     parse_gmail=parse_gmail,
                                 )
-                            finally:
-                                total_decompressed += bounded_fp.bytes_read
-                    except ArchiveSizeLimitError:
-                        raise
-                    except Exception:
-                        pass
-                continue
+                        except ArchiveSizeLimitError:
+                            raise
+                        except Exception:
+                            if bounded_outer is not None and bounded_outer.limit_error is not None:
+                                raise bounded_outer.limit_error
+                            pass
+                    continue
 
-            fobj = tf.extractfile(member)
-            if fobj is None:
-                continue
-            with fobj:
-                remaining = MAX_ARCHIVE_TOTAL_BYTES - total_decompressed
-                effective = min(MAX_ARCHIVE_ENTRY_BYTES, max(0, remaining))
-                limit_kind = "archive total" if remaining < MAX_ARCHIVE_ENTRY_BYTES else "entry"
-                data = _read_bounded(fobj, effective, label=member.name, limit_kind=limit_kind)
-                total_decompressed += len(data)
-            if not data:
-                continue
+                fobj = tf.extractfile(member)
+                if fobj is None:
+                    continue
+                with fobj:
+                    if outer_bounded:
+                        data = _read_bounded(fobj, MAX_ARCHIVE_ENTRY_BYTES, label=member.name, limit_kind="entry")
+                    else:
+                        effective = min(MAX_ARCHIVE_ENTRY_BYTES, max(0, budget[0]))
+                        limit_kind = "archive total" if budget[0] < MAX_ARCHIVE_ENTRY_BYTES else "entry"
+                        data = _read_bounded(fobj, effective, label=member.name, limit_kind=limit_kind)
+                        budget[0] -= len(data)
+                if not data:
+                    continue
 
-            yield from _iter_records_from_bytes(
-                data,
-                folder_parts,
-                fname,
-                include_deleted=include_deleted,
-                ext_flags=ext_flags,
-                parse_gmail=parse_gmail,
-            )
+                yield from _iter_records_from_bytes(
+                    data,
+                    folder_parts,
+                    fname,
+                    include_deleted=include_deleted,
+                    ext_flags=ext_flags,
+                    parse_gmail=parse_gmail,
+                    _budget=budget,
+                    _depth=_depth,
+                )
+        except ArchiveSizeLimitError:
+            raise
+        except tarfile.TarError:
+            if bounded_outer is not None and bounded_outer.limit_error is not None:
+                raise bounded_outer.limit_error
+            raise
+    finally:
+        for h in reversed(close_handles):
+            try:
+                h.close()
+            except Exception:
+                pass
 
 
 def iter_file_records(
@@ -2448,34 +2683,62 @@ def iter_file_records(
         return
 
     if low.endswith((".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz")):
-        yield from iter_tar_records(file_path, folder_parts or [], include_deleted=include_deleted, parse_gmail=parse_gmail)
+        yield from iter_tar_records(
+            file_path,
+            folder_parts or [],
+            include_deleted=include_deleted,
+            parse_gmail=parse_gmail,
+            _budget=[MAX_ARCHIVE_TOTAL_BYTES],
+            _depth=1,
+        )
         return
 
     if low.endswith((".zip", ".olm")):
-        yield from iter_zip_or_olm_records(lp, folder_parts or [], include_deleted=include_deleted, parse_gmail=parse_gmail)
+        yield from iter_zip_or_olm_records(
+            lp,
+            folder_parts or [],
+            include_deleted=include_deleted,
+            parse_gmail=parse_gmail,
+            _budget=[MAX_ARCHIVE_TOTAL_BYTES],
+            _depth=1,
+        )
         return
 
     if low.endswith((".gz", ".bz2", ".xz")):
         open_fn = gzip.open if low.endswith(".gz") else (bz2.open if low.endswith(".bz2") else lzma.open)
         inner_name = os.path.splitext(fname)[0]
         inner_low = inner_name.lower()
+        budget = [MAX_ARCHIVE_TOTAL_BYTES]
         try:
             with open_fn(lp, "rb") as zfp:
                 head = zfp.read(4096)
                 fmt = _sniff_stream_format(head)
+            if fmt == "tar":
+                yield from iter_tar_records(
+                    file_path,
+                    folder_parts or [],
+                    include_deleted=include_deleted,
+                    parse_gmail=parse_gmail,
+                    _budget=budget,
+                    _depth=1,
+                )
+                return
             if inner_low.endswith(".mbox") or fmt == "mbox":
                 f_parts = list(folder_parts) if folder_parts is not None else [clean_folder_segment(os.path.splitext(inner_name)[0] or "Inbox")]
                 with open_fn(lp, "rb") as zfp:
-                    bounded_zfp = _BoundedStream(zfp, MAX_ARCHIVE_TOTAL_BYTES, label=fname)
+                    bounded_zfp = _BoundedStream(zfp, MAX_ARCHIVE_TOTAL_BYTES, label=fname, budget=budget)
                     yield from iter_mbox_stream(bounded_zfp, f_parts, os.path.splitext(inner_name)[0], include_deleted, parse_gmail=parse_gmail)
                 return
             if fmt == "mmdf":
                 with open_fn(lp, "rb") as zfp:
-                    bounded_zfp = _BoundedStream(zfp, MAX_ARCHIVE_TOTAL_BYTES, label=fname)
+                    bounded_zfp = _BoundedStream(zfp, MAX_ARCHIVE_TOTAL_BYTES, label=fname, budget=budget)
                     yield from iter_mmdf_stream(bounded_zfp, default_folder, os.path.splitext(inner_name)[0], include_deleted)
                 return
+            effective = min(MAX_ARCHIVE_ENTRY_BYTES, max(0, budget[0]))
+            limit_kind = "archive total" if budget[0] < MAX_ARCHIVE_ENTRY_BYTES else "entry"
             with open_fn(lp, "rb") as zfp:
-                data = _read_bounded(zfp, MAX_ARCHIVE_ENTRY_BYTES, label=fname)
+                data = _read_bounded(zfp, effective, label=fname, limit_kind=limit_kind)
+            budget[0] -= len(data)
             yield from _iter_records_from_bytes(
                 data,
                 default_folder,
@@ -2483,6 +2746,8 @@ def iter_file_records(
                 include_deleted=include_deleted,
                 ext_flags=ext_flags,
                 parse_gmail=parse_gmail,
+                _budget=budget,
+                _depth=1,
             )
         except ArchiveSizeLimitError:
             raise
@@ -2511,7 +2776,14 @@ def iter_file_records(
             pass
 
     if fmt == "zip":
-        yield from iter_zip_or_olm_records(lp, folder_parts or [], include_deleted=include_deleted, parse_gmail=parse_gmail)
+        yield from iter_zip_or_olm_records(
+            lp,
+            folder_parts or [],
+            include_deleted=include_deleted,
+            parse_gmail=parse_gmail,
+            _budget=[MAX_ARCHIVE_TOTAL_BYTES],
+            _depth=1,
+        )
         return
 
     try:

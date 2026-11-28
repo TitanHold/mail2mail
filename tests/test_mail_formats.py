@@ -348,6 +348,90 @@ class TestMailFormats(unittest.TestCase):
             with self.assertRaises(ValueError):
                 list(mail_formats.iter_mail_records(gz_bomb_path))
 
+    def test_nested_archive_shared_budget_depth_limit_and_outer_tar_bomb(self):
+        import io
+        from unittest import mock
+
+        # 1. Nested archive shared cumulative budget across inner ZIPs
+        def make_inner_zip(body_char: bytes, size: int) -> bytes:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("Inbox/m.eml", b"From: a@b.com\r\nSubject: Inner\r\n\r\n" + body_char * size)
+            return buf.getvalue()
+
+        nested_budget_zip = os.path.join(self.tmpdir, "nested_budget.zip")
+        with zipfile.ZipFile(nested_budget_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("part1.zip", make_inner_zip(b"A", 600))
+            zf.writestr("part2.zip", make_inner_zip(b"B", 600))
+            zf.writestr("part3.zip", make_inner_zip(b"C", 600))
+
+        # Each inner ZIP is < 1024 bytes, but cumulative across outer + inner exceeds 1500
+        with mock.patch.object(mail_formats, "MAX_ARCHIVE_ENTRY_BYTES", 2048), \
+             mock.patch.object(mail_formats, "MAX_ARCHIVE_TOTAL_BYTES", 1500):
+            with self.assertRaises(mail_formats.ArchiveSizeLimitError):
+                list(mail_formats.iter_mail_records(nested_budget_zip))
+
+        # 2. Nesting depth cap: 5 nested ZIPs succeed, 6 nested ZIPs raise ArchiveSizeLimitError
+        def wrap_zip_layers(layers: int) -> str:
+            payload = b"From: a@b.com\r\nSubject: Deep\r\n\r\nOK\r\n"
+            name = "msg.eml"
+            for idx in range(layers):
+                buf = io.BytesIO()
+                with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                    zf.writestr(name, payload)
+                payload = buf.getvalue()
+                name = f"layer_{idx}.zip"
+            out_path = os.path.join(self.tmpdir, f"depth_{layers}.zip")
+            with open(out_path, "wb") as fp:
+                fp.write(payload)
+            return out_path
+
+        depth5_path = wrap_zip_layers(5)
+        self.assertEqual(len(list(mail_formats.iter_mail_records(depth5_path))), 1)
+
+        depth6_path = wrap_zip_layers(6)
+        with self.assertRaises(mail_formats.ArchiveSizeLimitError) as ctx_depth:
+            list(mail_formats.iter_mail_records(depth6_path))
+        self.assertIn("nesting depth", str(ctx_depth.exception))
+
+        # 3. Outer compressed TAR bomb (.tar.gz / .tar.bz2 / .tar.xz) capped BEFORE tarfile reads
+        for ext, mode in ((".tar.gz", "w:gz"), (".tar.bz2", "w:bz2"), (".tar.xz", "w:xz")):
+            bomb_tar = os.path.join(self.tmpdir, f"bomb{ext}")
+            with tarfile.open(bomb_tar, mode) as tf:
+                payload = b"From: a@b.com\r\nSubject: TarBomb\r\n\r\n" + (b"Z" * 16384)
+                ti = tarfile.TarInfo("Inbox/big.eml")
+                ti.size = len(payload)
+                tf.addfile(ti, io.BytesIO(payload))
+            with mock.patch.object(mail_formats, "MAX_ARCHIVE_TOTAL_BYTES", 4096):
+                with self.assertRaises(mail_formats.ArchiveSizeLimitError):
+                    list(mail_formats.iter_mail_records(bomb_tar))
+
+    def test_olm_rejects_utf16_xxe_and_sanitizes_crlf_headers(self):
+        # 1. UTF-16-LE and UTF-16-BE <!DOCTYPE / <!ENTITY payloads must be rejected
+        xxe_xml = '<?xml version="1.0" encoding="UTF-16"?><!DOCTYPE foo [<!ENTITY xxe "secret">]><emails><email><OPFMessageCopySubject>&xxe;</OPFMessageCopySubject></email></emails>'
+        olm_xxe = os.path.join(self.tmpdir, "xxe_utf16.olm")
+        with zipfile.ZipFile(olm_xxe, "w") as zf:
+            zf.writestr("Accounts/a/com.microsoft.__Messages/Inbox/message_0001.xml", xxe_xml.encode("utf-16-le"))
+            zf.writestr("Accounts/a/com.microsoft.__Messages/Inbox/message_0002.xml", b"\xff\xfe" + xxe_xml.encode("utf-16-le"))
+            zf.writestr("Accounts/a/com.microsoft.__Messages/Inbox/message_0003.xml", b"\xfe\xff" + xxe_xml.encode("utf-16-be"))
+            # Legitimate UTF-8 message with CRLF inside untrusted subject/sender must not crash
+            crlf_xml = """<?xml version="1.0" encoding="UTF-8"?>
+            <emails><email>
+              <OPFMessageCopySubject>Hello&#13;&#10;Bcc: evil@example.com</OPFMessageCopySubject>
+              <OPFMessageCopyFromAddresses>
+                <emailAddress OPFContactEmailAddressName="Alice&#13;&#10;X-Hdr: 1" OPFContactEmailAddressAddress="alice@example.com"/>
+              </OPFMessageCopyFromAddresses>
+              <OPFMessageCopyBody>Safe body</OPFMessageCopyBody>
+            </email></emails>"""
+            zf.writestr("Accounts/a/com.microsoft.__Messages/Inbox/message_0004.xml", crlf_xml)
+
+        recs = list(mail_formats.iter_mail_records(olm_xxe))
+        self.assertEqual(len(recs), 1)
+        parsed = email.message_from_bytes(recs[0].raw_bytes, policy=policy.default)
+        self.assertNotIn("\r", parsed["Subject"])
+        self.assertNotIn("\n", parsed["Subject"])
+        self.assertIn("Hello", parsed["Subject"])
+
 
 if __name__ == "__main__":
     unittest.main()

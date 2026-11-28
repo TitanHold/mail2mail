@@ -25,6 +25,50 @@ MCP_PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "mail2mail-mcp"
 SERVER_VERSION = "2.3.0"
 
+SUBPROCESS_TIMEOUT_SEC = 300
+MAX_SUBPROCESS_OUTPUT_BYTES = 256 * 1024  # 256 KiB cap on captured CLI output
+
+POLICY_READ_ONLY_ONLY = "ReadOnlyOnly"
+POLICY_DRY_RUN_ONLY = "DryRunOnly"
+POLICY_ALLOW_MUTATING = "AllowMutating"
+
+
+def resolve_policy_mode(allow_mutating: bool = False, dry_run_only: bool = False) -> str:
+    """Resolve MCP policy mode from CLI flags (dry_run_only takes fail-safer precedence)."""
+    if dry_run_only:
+        return POLICY_DRY_RUN_ONLY
+    if allow_mutating:
+        return POLICY_ALLOW_MUTATING
+    return POLICY_READ_ONLY_ONLY
+
+
+def _bound_output(text: Optional[str], max_chars: int = MAX_SUBPROCESS_OUTPUT_BYTES) -> str:
+    if not text:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    return text[:max_chars] + "\n...[truncated]"
+
+
+def _run_cli_subprocess(cmd: List[str], op_name: str) -> str:
+    """Run a child mail2mail CLI command with a timeout and bounded stdout/stderr capture."""
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=SUBPROCESS_TIMEOUT_SEC,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"{op_name} timed out after {SUBPROCESS_TIMEOUT_SEC}s") from exc
+
+    stdout = _bound_output(proc.stdout)
+    stderr = _bound_output(proc.stderr)
+    if proc.returncode != 0:
+        raise RuntimeError(f"{op_name} failed (code {proc.returncode}):\n{stderr or stdout}")
+    return stdout.strip()
+
 
 def get_system_info() -> Dict[str, Any]:
     """Inspect local operating environment and toolchain availability."""
@@ -274,16 +318,14 @@ def run_convert(
         if audit_log.strip():
             cmd.extend(["--audit-log", _safe_cli_path(audit_log, "audit_log")])
 
-    proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
-    if proc.returncode != 0:
-        raise RuntimeError(f"Conversion failed (code {proc.returncode}):\n{proc.stderr or proc.stdout}")
+    cli_output = _run_cli_subprocess(cmd, "Conversion")
 
     return {
         "status": "success",
         "source": norm_src,
         "destination": norm_dest,
         "target_format": target,
-        "cli_output": proc.stdout.strip(),
+        "cli_output": cli_output,
     }
 
 
@@ -418,9 +460,7 @@ def run_split(
         else:
             cmd.extend(["--max-dir-size", f"{vol_mb}MB"])
 
-    proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
-    if proc.returncode != 0:
-        raise RuntimeError(f"Split failed (code {proc.returncode}):\n{proc.stderr or proc.stdout}")
+    cli_output = _run_cli_subprocess(cmd, "Split")
 
     return {
         "status": "success",
@@ -428,7 +468,7 @@ def run_split(
         "destination_dir": norm_dest,
         "split_by": split_by,
         "target_format": target,
-        "cli_output": proc.stdout.strip(),
+        "cli_output": cli_output,
     }
 
 
@@ -524,13 +564,26 @@ def _is_mutating_call(name: str, args: Dict[str, Any]) -> bool:
     return False
 
 
-def _enforce_policy(name: str, args: Dict[str, Any], allow_mutating: bool) -> Optional[Dict[str, Any]]:
+def _enforce_policy(
+    name: str,
+    args: Dict[str, Any],
+    allow_mutating: bool = False,
+    dry_run_only: bool = False,
+) -> Optional[Dict[str, Any]]:
     if not _is_mutating_call(name, args):
         return None
-    if not allow_mutating:
+    mode = resolve_policy_mode(allow_mutating=allow_mutating, dry_run_only=dry_run_only)
+    if mode == POLICY_READ_ONLY_ONLY:
         return {
             "code": -32003,
-            "message": f"SAFETY REFUSAL: tool '{name}' writes files to disk and is blocked under ReadOnlyOnly policy (start with --allow-mutating)",
+            "message": f"SAFETY REFUSAL: tool '{name}' writes files to disk and is blocked under ReadOnlyOnly policy (start with --allow-mutating or --dry-run-only)",
+        }
+    if mode == POLICY_DRY_RUN_ONLY:
+        if args.get("dry_run") is True:
+            return None
+        return {
+            "code": -32003,
+            "message": f"SAFETY REFUSAL: tool '{name}' requires dry_run=true under DryRunOnly policy",
         }
     if args.get("dry_run") is True:
         return None
@@ -542,14 +595,35 @@ def _enforce_policy(name: str, args: Dict[str, Any], allow_mutating: bool) -> Op
     return None
 
 
-def handle_jsonrpc(req: Dict[str, Any], allow_mutating: bool = False) -> Optional[Dict[str, Any]]:
+def handle_jsonrpc(
+    req: Any,
+    allow_mutating: bool = False,
+    dry_run_only: bool = False,
+) -> Optional[Dict[str, Any]]:
     """Process a single JSON-RPC 2.0 request."""
+    if not isinstance(req, dict):
+        return {
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {"code": -32600, "message": "Invalid Request: expected JSON object"},
+        }
+
     req_id = req.get("id")
     method = req.get("method")
-    if not method:
-        if req_id is not None:
-            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32600, "message": "Missing method"}}
-        return None
+    if not isinstance(method, str) or not method:
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id if isinstance(req_id, (str, int)) else None,
+            "error": {"code": -32600, "message": "Invalid Request: missing or non-string method"},
+        }
+
+    raw_params = req.get("params")
+    if raw_params is not None and not isinstance(raw_params, dict):
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32602, "message": "Invalid params: params must be a JSON object"},
+        }
 
     if method == "initialize":
         return {
@@ -572,13 +646,6 @@ def handle_jsonrpc(req: Dict[str, Any], allow_mutating: bool = False) -> Optiona
         return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": get_tools_manifest()}}
 
     if method == "tools/call":
-        raw_params = req.get("params")
-        if raw_params is not None and not isinstance(raw_params, dict):
-            return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": {"code": -32602, "message": "Invalid params: params must be a JSON object"},
-            }
         params = raw_params or {}
         name = params.get("name")
         if not isinstance(name, str) or not name.strip():
@@ -596,7 +663,12 @@ def handle_jsonrpc(req: Dict[str, Any], allow_mutating: bool = False) -> Optiona
             }
         args = raw_args or {}
 
-        policy_err = _enforce_policy(name, args, allow_mutating)
+        policy_err = _enforce_policy(
+            name,
+            args,
+            allow_mutating=allow_mutating,
+            dry_run_only=dry_run_only,
+        )
         if policy_err is not None:
             return {
                 "jsonrpc": "2.0",
@@ -677,7 +749,7 @@ def handle_jsonrpc(req: Dict[str, Any], allow_mutating: bool = False) -> Optiona
     }
 
 
-def run_stdio_server(allow_mutating: bool = False) -> None:
+def run_stdio_server(allow_mutating: bool = False, dry_run_only: bool = False) -> None:
     """Run standard I/O newline-delimited JSON-RPC loop."""
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -690,7 +762,7 @@ def run_stdio_server(allow_mutating: bool = False) -> None:
             continue
         try:
             req = json.loads(trimmed)
-            resp = handle_jsonrpc(req, allow_mutating=allow_mutating)
+            resp = handle_jsonrpc(req, allow_mutating=allow_mutating, dry_run_only=dry_run_only)
             if resp is not None:
                 sys.stdout.write(json.dumps(resp) + "\n")
                 sys.stdout.flush()
@@ -715,13 +787,15 @@ def main(argv: Optional[List[str]] = None) -> None:
             "mail2mail MCP Server (Model Context Protocol)\n\n"
             "Usage:\n"
             "  python mail2mcp.py                   Run stdio JSON-RPC server (ReadOnlyOnly default)\n"
+            "  python mail2mcp.py --dry-run-only    Allow read-only tools and dry_run=true previews only\n"
             "  python mail2mcp.py --allow-mutating  Permit disk-writing tools with confirm_destructive=true\n"
             "  python mail2mcp.py --tools           Print tool schemas in JSON format\n"
         )
         return
 
     allow_mutating = "--allow-mutating" in args
-    run_stdio_server(allow_mutating=allow_mutating)
+    dry_run_only = "--dry-run-only" in args
+    run_stdio_server(allow_mutating=allow_mutating, dry_run_only=dry_run_only)
 
 
 if __name__ == "__main__":

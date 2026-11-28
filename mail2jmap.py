@@ -29,6 +29,7 @@ import email.message
 import email.utils
 import json
 import os
+import re
 import ssl
 import sys
 import urllib.error
@@ -59,9 +60,113 @@ def _contains_control_chars(value: str) -> bool:
     return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
 
 
+def _sanitize_header_value(value: Any) -> str:
+    """Strip CR, LF, and NUL bytes from untrusted header text so EmailMessage never raises ValueError."""
+    if value is None:
+        return ""
+    text = str(value).replace("\x00", "")
+    return re.sub(r"[\r\n]+", " ", text).strip()
+
+
+def _format_safe_address(entry: Any) -> str:
+    """Format a JMAP address dict safely with CR/LF stripped."""
+    if not isinstance(entry, dict):
+        return _sanitize_header_value(entry)
+    name = _sanitize_header_value(entry.get("name") or "")
+    addr = _sanitize_header_value(entry.get("email") or "")
+    if not addr:
+        return name
+    return _sanitize_header_value(email.utils.formataddr((name, addr)))
+
+
+def _effective_port(parsed: urllib.parse.ParseResult) -> int:
+    if parsed.port is not None:
+        return parsed.port
+    return 443 if parsed.scheme.lower() == "https" else 80
+
+
+def _validate_session_api_url(session_url: str, api_url: str) -> None:
+    """Reject https->http downgrade and cross-origin apiUrl redirects during JMAP session discovery."""
+    if not isinstance(api_url, str) or not api_url.strip():
+        raise JmapError("JMAP session did not specify an apiUrl.")
+    if _contains_control_chars(api_url) or any(ch.isspace() for ch in api_url):
+        raise JmapError("Invalid JMAP apiUrl: must not contain control characters, CR/LF, or whitespace.")
+
+    sess_parsed = urllib.parse.urlparse(session_url)
+    api_parsed = urllib.parse.urlparse(api_url)
+    sess_scheme = sess_parsed.scheme.lower()
+    api_scheme = api_parsed.scheme.lower()
+
+    if api_scheme not in ("https", "http") or not api_parsed.netloc or not api_parsed.hostname:
+        raise JmapError(f"Unsupported or invalid JMAP apiUrl scheme: {api_url}")
+
+    if sess_scheme == "https" and api_scheme != "https":
+        raise JmapError(
+            f"Refusing JMAP session apiUrl downgrade from https:// to {api_scheme}:// ({api_url})."
+        )
+
+    if api_scheme == "http" and not _is_loopback_host(api_parsed.hostname):
+        raise JmapError(
+            f"Refusing plaintext http:// JMAP apiUrl to non-loopback host '{api_parsed.hostname}'."
+        )
+
+    sess_host = (sess_parsed.hostname or "").strip().strip("[]").lower()
+    api_host = (api_parsed.hostname or "").strip().strip("[]").lower()
+    if sess_host != api_host:
+        raise JmapError(
+            f"Refusing cross-origin JMAP apiUrl host '{api_host}' (expected session host '{sess_host}')."
+        )
+
+    try:
+        sess_port = _effective_port(sess_parsed)
+        api_port = _effective_port(api_parsed)
+    except ValueError as exc:
+        raise JmapError(f"Invalid port in JMAP URL: {exc}") from exc
+
+    port_ok = (
+        sess_port == api_port
+        if sess_scheme == api_scheme
+        else (sess_port == api_port or (sess_scheme == "http" and api_scheme == "https" and sess_port == 80 and api_port == 443))
+    )
+    if not port_ok:
+        raise JmapError(
+            f"Refusing cross-origin JMAP apiUrl port {api_port} (expected session port {sess_port})."
+        )
+
+
+def _safe_output_path(output: str) -> str:
+    """Validate output path and reject leading '-' CLI flag injection before forwarding to exporters."""
+    if not isinstance(output, str) or not output.strip() or _contains_control_chars(output):
+        raise JmapError(f"Invalid output path: {output!r}")
+    if output.lstrip().startswith("-"):
+        raise JmapError(
+            f"Refusing unsafe output path starting with '-': {output!r}; pass an explicit path such as './{output.lstrip()}'."
+        )
+    resolved = os.path.abspath(os.path.normpath(output))
+    if resolved.startswith("-"):
+        raise JmapError(f"Unsafe resolved output path cannot start with '-': {resolved!r}")
+    return resolved
+
+
 class JmapError(Exception):
     """Base exception for JMAP protocol and network failures."""
     pass
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse all HTTP redirects on JMAP requests to prevent Bearer credential leaks and TLS downgrades."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise JmapError(
+            f"Refusing HTTP {code} redirect during JMAP request (redirects are disabled to protect Bearer credentials and TLS)."
+        )
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        raise JmapError(
+            f"Refusing HTTP {code} redirect during JMAP request (redirects are disabled to protect Bearer credentials and TLS)."
+        )
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
 class JmapSession:
@@ -92,17 +197,15 @@ class JmapSession:
         )
 
     def _create_ssl_context(self, hostname: Optional[str] = None) -> ssl.SSLContext:
-        ctx = ssl.create_default_context()
         if self.insecure:
             target_host = hostname if hostname is not None else urllib.parse.urlparse(self.session_url).hostname
-            if not _is_loopback_host(target_host):
-                raise JmapError(
-                    f"Refusing --insecure (TLS certificate verification disabled) for non-loopback host "
-                    f"'{target_host}'; certificate verification may only be disabled for loopback hosts "
-                    f"(127.0.0.1, localhost, ::1)."
-                )
-            ctx.check_hostname = False
-            ctx.verify_mode = ssl.CERT_NONE
+            raise JmapError(
+                f"Refusing --insecure for host '{target_host}': TLS certificate verification cannot be "
+                f"disabled (CERT_NONE is prohibited); use a trusted certificate or loopback http:// for local tests."
+            )
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = True
+        ctx.verify_mode = ssl.CERT_REQUIRED
         return ctx
 
     def request(
@@ -142,9 +245,13 @@ class JmapSession:
 
         req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method)
         ctx = self._create_ssl_context(parsed.hostname)
+        opener = urllib.request.build_opener(
+            _NoRedirectHandler(),
+            urllib.request.HTTPSHandler(context=ctx),
+        )
 
         try:
-            with urllib.request.urlopen(req, context=ctx, timeout=30) as resp:
+            with opener.open(req, timeout=30) as resp:
                 status = resp.status
                 raw_bytes = resp.read(MAX_JMAP_RESPONSE_BYTES + 1)
                 if len(raw_bytes) > MAX_JMAP_RESPONSE_BYTES:
@@ -167,8 +274,11 @@ class JmapSession:
         if status != 200:
             raise JmapError(f"Session discovery failed with HTTP {status}: {data}")
 
+        discovered_api_url = data.get("apiUrl", "")
+        _validate_session_api_url(self.session_url, discovered_api_url)
+
         self.raw_session = data
-        self.api_url = data.get("apiUrl", "")
+        self.api_url = discovered_api_url
         self.download_url = data.get("downloadUrl", "")
         self.upload_url = data.get("uploadUrl", "")
         self.capabilities = data.get("capabilities", {})
@@ -181,8 +291,6 @@ class JmapSession:
 
         if not self.primary_account_id:
             raise JmapError("No mail-capable JMAP account found in session response.")
-        if not self.api_url:
-            raise JmapError("JMAP session did not specify an apiUrl.")
 
 
 class JmapClient:
@@ -362,51 +470,58 @@ def jmap_item_to_email_message(
     msg = email.message.EmailMessage()
 
     # Subject
-    msg["Subject"] = item.get("subject") or "(No Subject)"
+    msg["Subject"] = _sanitize_header_value(item.get("subject")) or "(No Subject)"
 
     # Addresses
     if item.get("from"):
-        f = item["from"][0]
-        msg["From"] = email.utils.formataddr((f.get("name") or "", f.get("email") or ""))
+        from_val = _format_safe_address(item["from"][0])
+        if from_val:
+            msg["From"] = from_val
 
     if item.get("to"):
-        msg["To"] = ", ".join(
-            email.utils.formataddr((r.get("name") or "", r.get("email") or "")) for r in item["to"]
-        )
+        to_val = ", ".join(filter(None, (_format_safe_address(r) for r in item["to"])))
+        if to_val:
+            msg["To"] = to_val
     if item.get("cc"):
-        msg["Cc"] = ", ".join(
-            email.utils.formataddr((r.get("name") or "", r.get("email") or "")) for r in item["cc"]
-        )
+        cc_val = ", ".join(filter(None, (_format_safe_address(r) for r in item["cc"])))
+        if cc_val:
+            msg["Cc"] = cc_val
     if item.get("bcc"):
-        msg["Bcc"] = ", ".join(
-            email.utils.formataddr((r.get("name") or "", r.get("email") or "")) for r in item["bcc"]
-        )
+        bcc_val = ", ".join(filter(None, (_format_safe_address(r) for r in item["bcc"])))
+        if bcc_val:
+            msg["Bcc"] = bcc_val
     if item.get("replyTo"):
-        msg["Reply-To"] = ", ".join(
-            email.utils.formataddr((r.get("name") or "", r.get("email") or "")) for r in item["replyTo"]
-        )
+        reply_val = ", ".join(filter(None, (_format_safe_address(r) for r in item["replyTo"])))
+        if reply_val:
+            msg["Reply-To"] = reply_val
 
     # Identifiers
     msg_ids = item.get("messageId") or []
-    if msg_ids:
-        msg["Message-ID"] = msg_ids[0]
+    safe_msg_id = _sanitize_header_value(msg_ids[0]) if msg_ids else ""
+    if safe_msg_id:
+        msg["Message-ID"] = safe_msg_id
     else:
-        msg["Message-ID"] = f"<{item.get('id', 'unknown')}@jmap.local>"
+        safe_id = _sanitize_header_value(item.get("id", "unknown")) or "unknown"
+        msg["Message-ID"] = f"<{safe_id}@jmap.local>"
 
     in_reply = item.get("inReplyTo") or []
     if in_reply:
-        msg["In-Reply-To"] = in_reply[0]
+        safe_in_reply = _sanitize_header_value(in_reply[0])
+        if safe_in_reply:
+            msg["In-Reply-To"] = safe_in_reply
 
     refs = item.get("references") or []
     if refs:
-        msg["References"] = " ".join(refs)
+        safe_refs = " ".join(filter(None, (_sanitize_header_value(r) for r in refs)))
+        if safe_refs:
+            msg["References"] = safe_refs
 
     # Dates
     date_str = item.get("sentAt") or item.get("receivedAt")
     if date_str:
         try:
-            dt = datetime.fromisoformat(date_str.replace("Z", "+00:00"))
-            msg["Date"] = email.utils.format_datetime(dt)
+            dt = datetime.fromisoformat(_sanitize_header_value(date_str).replace("Z", "+00:00"))
+            msg["Date"] = _sanitize_header_value(email.utils.format_datetime(dt))
         except Exception:
             msg["Date"] = email.utils.formatdate(timeval=None, localtime=False, usegmt=True)
     else:
@@ -569,6 +684,7 @@ def export_jmap(
     insecure: bool = False,
 ) -> int:
     """Connect to a JMAP server, stream all emails, and export to PST, MBOX, or EML."""
+    safe_output = _safe_output_path(output)
     client = JmapClient(session_url=session_url, token=token, insecure=insecure)
     print(f"[*] Connecting to JMAP session: {session_url}...")
     client.connect()
@@ -584,7 +700,7 @@ def export_jmap(
             print(f"[!] Warning: could not load checkpoint file ({e}), starting fresh.")
             chk = {}
 
-    out_low = output.lower()
+    out_low = safe_output.lower()
     inferred_fmt = target_format or ("pst" if out_low.endswith(".pst") else ("mbox" if out_low.endswith((".mbox", ".mbox.gz")) else "eml"))
 
     raw_items: List[Dict[str, Any]] = []
@@ -625,16 +741,16 @@ def export_jmap(
     try:
         if inferred_fmt == "pst":
             import mail2pst
-            print(f"[*] Exporting to Outlook PST: {output}...")
-            mail2pst.main([temp_path, output], prog="mail2jmap")
+            print(f"[*] Exporting to Outlook PST: {safe_output}...")
+            mail2pst.main([temp_path, safe_output], prog="mail2jmap")
         elif inferred_fmt == "mbox":
             import mail2mbox
-            print(f"[*] Exporting to MBOX: {output}...")
-            mail2mbox.main([temp_path, output], prog="mail2jmap")
+            print(f"[*] Exporting to MBOX: {safe_output}...")
+            mail2mbox.main([temp_path, safe_output], prog="mail2jmap")
         else:
             import mail2eml
-            print(f"[*] Exporting to EML directory: {output}...")
-            mail2eml.main([temp_path, output], prog="mail2jmap")
+            print(f"[*] Exporting to EML directory: {safe_output}...")
+            mail2eml.main([temp_path, safe_output], prog="mail2jmap")
     finally:
         try:
             os.remove(temp_path)
@@ -690,7 +806,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     parser.add_argument(
         "--insecure",
         action="store_true",
-        help="Disable SSL/TLS certificate verification (loopback 127.0.0.1/localhost/::1 only)",
+        help="Deprecated (rejected): TLS certificate verification is strictly enforced (CERT_NONE is prohibited)",
     )
 
     args = parser.parse_args(argv)

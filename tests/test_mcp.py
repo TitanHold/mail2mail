@@ -433,6 +433,119 @@ class TestMail2Mcp(unittest.TestCase):
             self.assertTrue(rows[0]["folder"].startswith("'="))
             self.assertTrue(rows[0]["source_name"].startswith("'+"))
 
+    def test_handle_jsonrpc_and_stdio_guard_non_dict_payloads_and_params(self):
+        # Non-dict JSON payloads must return -32600 instead of raising AttributeError
+        for bad_payload in ([1, 2, 3], 42, "hello", None, True):
+            resp = mail2mcp.handle_jsonrpc(bad_payload)
+            self.assertIsNotNone(resp)
+            self.assertEqual(resp["error"]["code"], -32600)
+
+        # Non-string method must return -32600
+        resp_bad_method = mail2mcp.handle_jsonrpc({"jsonrpc": "2.0", "id": 7, "method": 123})
+        self.assertEqual(resp_bad_method["error"]["code"], -32600)
+
+        # Non-dict params must return -32602
+        for bad_params in ("not_a_dict", [1, 2], 99):
+            resp_bad_params = mail2mcp.handle_jsonrpc({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": bad_params,
+            })
+            self.assertEqual(resp_bad_params["error"]["code"], -32602)
+
+        # Stdio loop survives non-dict JSON lines cleanly
+        script = os.path.join(os.path.dirname(__file__), "..", "mail2mcp.py")
+        proc = subprocess.run(
+            [sys.executable, script],
+            input="[1, 2, 3]\nnull\n123\n",
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        lines = [json.loads(ln) for ln in proc.stdout.strip().splitlines() if ln.strip()]
+        self.assertEqual(len(lines), 3)
+        for line_resp in lines:
+            self.assertEqual(line_resp["error"]["code"], -32600)
+
+    def test_subprocess_timeout_and_bounded_output(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src = os.path.join(tmpdir, "box.mbox")
+            with open(src, "wb") as f:
+                f.write(b"From a@b.com Fri Nov 6 10:00:00 2026\r\nFrom: a@b.com\r\nSubject: S\r\n\r\nBody\r\n")
+            out_dir = os.path.join(tmpdir, "out")
+
+            # TimeoutExpired is converted into clean RuntimeError
+            with patch(
+                "mail2mcp.subprocess.run",
+                side_effect=subprocess.TimeoutExpired(cmd=["mail2mail.py"], timeout=1),
+            ):
+                with self.assertRaises(RuntimeError) as ctx_conv:
+                    mail2mcp.run_convert(src, out_dir, target_format="eml")
+                self.assertIn("timed out", str(ctx_conv.exception))
+
+                with self.assertRaises(RuntimeError) as ctx_split:
+                    mail2mcp.run_split(src, out_dir, target_format="eml")
+                self.assertIn("timed out", str(ctx_split.exception))
+
+            # Oversized stdout is truncated to bounded limit
+            huge_proc = MagicMock(returncode=0, stdout="X" * (mail2mcp.MAX_SUBPROCESS_OUTPUT_BYTES + 1024), stderr="")
+            with patch("mail2mcp.subprocess.run", return_value=huge_proc) as mock_run:
+                res = mail2mcp.run_convert(src, out_dir, target_format="eml")
+                self.assertIn("...[truncated]", res["cli_output"])
+                self.assertEqual(mock_run.call_args.kwargs.get("timeout"), mail2mcp.SUBPROCESS_TIMEOUT_SEC)
+
+    def test_dry_run_only_policy_and_cli_flag_parity(self):
+        # DryRunOnly allows dry_run=True preview but blocks live writes even with confirm_destructive=True
+        live_req = {
+            "jsonrpc": "2.0",
+            "id": 201,
+            "method": "tools/call",
+            "params": {
+                "name": "mail2mail_convert",
+                "arguments": {"source": "a.mbox", "destination": "b.eml", "confirm_destructive": True},
+            },
+        }
+        dry_req = {
+            "jsonrpc": "2.0",
+            "id": 202,
+            "method": "tools/call",
+            "params": {
+                "name": "mail2mail_convert",
+                "arguments": {"source": "a.mbox", "destination": "b.eml", "dry_run": True, "confirm_destructive": True},
+            },
+        }
+
+        resp_live = mail2mcp.handle_jsonrpc(live_req, dry_run_only=True)
+        self.assertEqual(resp_live["error"]["code"], -32003)
+        self.assertIn("DryRunOnly", resp_live["error"]["message"])
+
+        # Precedence: dry_run_only overrides allow_mutating (fail-safer)
+        resp_both = mail2mcp.handle_jsonrpc(live_req, allow_mutating=True, dry_run_only=True)
+        self.assertEqual(resp_both["error"]["code"], -32003)
+
+        resp_dry = mail2mcp.handle_jsonrpc(dry_req, dry_run_only=True)
+        self.assertFalse(resp_dry["result"]["isError"])
+        preview = json.loads(resp_dry["result"]["content"][0]["text"])
+        self.assertTrue(preview["dry_run"])
+        self.assertFalse(preview["applied"])
+        self.assertNotIn("confirm_destructive", preview["arguments"])
+
+        # End-to-end CLI check via both mail2mcp.py and mail2mail.py mcp
+        mcp_script = os.path.join(os.path.dirname(__file__), "..", "mail2mcp.py")
+        main_script = os.path.join(os.path.dirname(__file__), "..", "mail2mail.py")
+        payload = json.dumps(live_req) + "\n" + json.dumps(dry_req) + "\n"
+        for cmd in (
+            [sys.executable, mcp_script, "--dry-run-only"],
+            [sys.executable, main_script, "mcp", "--allow-mutating", "--dry-run-only"],
+        ):
+            proc = subprocess.run(cmd, input=payload, capture_output=True, text=True, check=True)
+            resps = [json.loads(ln) for ln in proc.stdout.strip().splitlines() if ln.strip()]
+            self.assertEqual(len(resps), 2)
+            self.assertEqual(resps[0]["error"]["code"], -32003)
+            self.assertFalse(resps[1]["result"]["isError"])
+            self.assertTrue(json.loads(resps[1]["result"]["content"][0]["text"])["dry_run"])
+
 
 if __name__ == "__main__":
     unittest.main()
