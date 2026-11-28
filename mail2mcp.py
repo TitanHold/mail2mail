@@ -190,6 +190,28 @@ def classify_mailbox_format(path: str) -> Dict[str, Any]:
         }
 
 
+def _safe_cli_path(raw: str, label: str) -> str:
+    """Resolve a path to an absolute normalized path so leading '-' cannot inject CLI flags."""
+    if not isinstance(raw, str) or not raw.strip() or any(ord(ch) < 32 for ch in raw):
+        raise ValueError(f"Invalid {label} path")
+    resolved = os.path.abspath(os.path.normpath(raw))
+    if resolved.startswith("-"):
+        raise ValueError(f"Unsafe {label} path cannot start with '-'")
+    return resolved
+
+
+def _safe_cli_value(raw: Optional[str], label: str) -> Optional[str]:
+    """Validate optional scalar CLI flag values against option injection and control characters."""
+    if raw is None:
+        return None
+    val = str(raw).strip()
+    if not val:
+        return None
+    if val.startswith("-") or any(ord(ch) < 32 for ch in val):
+        raise ValueError(f"Invalid {label} value: {raw!r}")
+    return val
+
+
 def run_convert(
     source: str,
     destination: str,
@@ -200,11 +222,13 @@ def run_convert(
     audit_log: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Execute mailbox conversion across formats."""
-    norm_src = os.path.normpath(source)
-    norm_dest = os.path.normpath(destination)
+    norm_src = _safe_cli_path(source, "source")
+    norm_dest = _safe_cli_path(destination, "destination")
     if not os.path.exists(norm_src):
         raise FileNotFoundError(f"Source path not found: {source}")
 
+    if target_format is not None and not isinstance(target_format, str):
+        raise ValueError(f"Unsupported target_format: {target_format}")
     target = target_format.lower() if target_format else None
     if not target:
         dest_lower = norm_dest.lower()
@@ -214,6 +238,8 @@ def run_convert(
             target = "mbox"
         else:
             target = "eml"
+    if target not in ("eml", "mbox", "pst"):
+        raise ValueError(f"Unsupported target_format: {target_format}")
 
     if target == "pst":
         info = get_system_info()
@@ -236,12 +262,17 @@ def run_convert(
 
     if dedup:
         cmd.append("--dedup")
-    if since:
-        cmd.extend(["--since", since])
-    if until:
-        cmd.extend(["--until", until])
-    if audit_log:
-        cmd.extend(["--audit-log", audit_log])
+    safe_since = _safe_cli_value(since, "since")
+    if safe_since:
+        cmd.extend(["--since", safe_since])
+    safe_until = _safe_cli_value(until, "until")
+    if safe_until:
+        cmd.extend(["--until", safe_until])
+    if audit_log is not None:
+        if not isinstance(audit_log, str):
+            raise ValueError("Invalid audit_log path")
+        if audit_log.strip():
+            cmd.extend(["--audit-log", _safe_cli_path(audit_log, "audit_log")])
 
     proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
     if proc.returncode != 0:
@@ -299,6 +330,11 @@ def run_audit(
     bates_start = rows[0]["bates_number"] if rows and bates_prefix else "N/A"
     bates_end = rows[-1]["bates_number"] if rows and bates_prefix else "N/A"
 
+    if output_csv is not None:
+        if not isinstance(output_csv, str):
+            raise ValueError("output_csv must be a string path")
+        output_csv = output_csv.strip() or None
+
     if output_csv:
         csv_path = os.path.normpath(output_csv)
         if os.path.dirname(csv_path):
@@ -334,14 +370,18 @@ def run_split(
     target_format: Optional[str] = "eml",
 ) -> Dict[str, Any]:
     """Split oversized mailbox into volumes by size or year."""
-    norm_src = os.path.normpath(source)
-    norm_dest = os.path.normpath(destination_dir)
+    norm_src = _safe_cli_path(source, "source")
+    norm_dest = _safe_cli_path(destination_dir, "destination_dir")
     if not os.path.exists(norm_src):
         raise FileNotFoundError(f"Source path not found: {source}")
 
+    if target_format is not None and not isinstance(target_format, str):
+        raise ValueError(f"Unsupported target_format: {target_format}")
     target = (target_format or "eml").lower()
     if target not in ("eml", "mbox", "pst"):
         raise ValueError(f"Unsupported target_format: {target_format}")
+    if split_by not in (None, "size", "year"):
+        raise ValueError(f"Unsupported split_by mode: {split_by}")
 
     if target == "pst":
         info = get_system_info()
@@ -430,6 +470,8 @@ def get_tools_manifest() -> List[Dict[str, Any]]:
                     "since": {"type": "string", "description": "Optional ISO/YYYY-MM-DD date filter"},
                     "until": {"type": "string", "description": "Optional ISO/YYYY-MM-DD date filter"},
                     "audit_log": {"type": "string", "description": "Optional audit log path"},
+                    "dry_run": {"type": "boolean", "description": "Preview conversion plan without writing files"},
+                    "confirm_destructive": {"type": "boolean", "description": "Must be true under --allow-mutating policy"},
                 },
                 "required": ["source", "destination"],
             },
@@ -442,10 +484,12 @@ def get_tools_manifest() -> List[Dict[str, Any]]:
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "Mailbox file or directory to audit"},
-                    "output_csv": {"type": "string", "description": "Optional CSV manifest export path"},
+                    "output_csv": {"type": "string", "description": "Optional CSV manifest export path (requires --allow-mutating + confirm_destructive=true)"},
                     "case_number": {"type": "string", "description": "Case reference (default: CASE-2026-M2M)"},
                     "examiner": {"type": "string", "description": "Examiner name or agent handle"},
                     "bates_prefix": {"type": "string", "description": "Bates stamp prefix"},
+                    "dry_run": {"type": "boolean", "description": "Preview audit CSV export without writing files"},
+                    "confirm_destructive": {"type": "boolean", "description": "Must be true when output_csv is set under --allow-mutating"},
                 },
                 "required": ["path"],
             },
@@ -462,6 +506,8 @@ def get_tools_manifest() -> List[Dict[str, Any]]:
                     "max_volume_mb": {"type": "integer", "description": "Maximum size per volume in MB"},
                     "split_by": {"type": "string", "enum": ["size", "year"], "description": "Split mode"},
                     "target_format": {"type": "string", "enum": ["eml", "mbox", "pst"], "description": "Target format"},
+                    "dry_run": {"type": "boolean", "description": "Preview split plan without writing files"},
+                    "confirm_destructive": {"type": "boolean", "description": "Must be true under --allow-mutating policy"},
                 },
                 "required": ["source", "destination_dir"],
             },
@@ -469,7 +515,34 @@ def get_tools_manifest() -> List[Dict[str, Any]]:
     ]
 
 
-def handle_jsonrpc(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def _is_mutating_call(name: str, args: Dict[str, Any]) -> bool:
+    if name in ("mail2mail_convert", "mail2mail_split"):
+        return True
+    if name == "mail2mail_audit":
+        out_csv = args.get("output_csv")
+        return isinstance(out_csv, str) and bool(out_csv.strip())
+    return False
+
+
+def _enforce_policy(name: str, args: Dict[str, Any], allow_mutating: bool) -> Optional[Dict[str, Any]]:
+    if not _is_mutating_call(name, args):
+        return None
+    if not allow_mutating:
+        return {
+            "code": -32003,
+            "message": f"SAFETY REFUSAL: tool '{name}' writes files to disk and is blocked under ReadOnlyOnly policy (start with --allow-mutating)",
+        }
+    if args.get("dry_run") is True:
+        return None
+    if args.get("confirm_destructive") is not True:
+        return {
+            "code": -32003,
+            "message": f"SAFETY REFUSAL: tool '{name}' requires confirm_destructive=true under AllowMutating policy",
+        }
+    return None
+
+
+def handle_jsonrpc(req: Dict[str, Any], allow_mutating: bool = False) -> Optional[Dict[str, Any]]:
     """Process a single JSON-RPC 2.0 request."""
     req_id = req.get("id")
     method = req.get("method")
@@ -523,8 +596,23 @@ def handle_jsonrpc(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             }
         args = raw_args or {}
 
+        policy_err = _enforce_policy(name, args, allow_mutating)
+        if policy_err is not None:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": policy_err,
+            }
+
         try:
-            if name == "mail2mail_info":
+            if _is_mutating_call(name, args) and args.get("dry_run") is True:
+                res = {
+                    "dry_run": True,
+                    "tool": name,
+                    "applied": False,
+                    "arguments": {k: v for k, v in args.items() if k != "confirm_destructive"},
+                }
+            elif name == "mail2mail_info":
                 res = get_system_info()
             elif name == "mail2mail_sniff":
                 res = classify_mailbox_format(args["path"])
@@ -589,7 +677,7 @@ def handle_jsonrpc(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     }
 
 
-def run_stdio_server() -> None:
+def run_stdio_server(allow_mutating: bool = False) -> None:
     """Run standard I/O newline-delimited JSON-RPC loop."""
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -602,7 +690,7 @@ def run_stdio_server() -> None:
             continue
         try:
             req = json.loads(trimmed)
-            resp = handle_jsonrpc(req)
+            resp = handle_jsonrpc(req, allow_mutating=allow_mutating)
             if resp is not None:
                 sys.stdout.write(json.dumps(resp) + "\n")
                 sys.stdout.flush()
@@ -626,12 +714,14 @@ def main(argv: Optional[List[str]] = None) -> None:
         print(
             "mail2mail MCP Server (Model Context Protocol)\n\n"
             "Usage:\n"
-            "  python mail2mcp.py          Run stdio JSON-RPC server\n"
-            "  python mail2mcp.py --tools  Print tool schemas in JSON format\n"
+            "  python mail2mcp.py                   Run stdio JSON-RPC server (ReadOnlyOnly default)\n"
+            "  python mail2mcp.py --allow-mutating  Permit disk-writing tools with confirm_destructive=true\n"
+            "  python mail2mcp.py --tools           Print tool schemas in JSON format\n"
         )
         return
 
-    run_stdio_server()
+    allow_mutating = "--allow-mutating" in args
+    run_stdio_server(allow_mutating=allow_mutating)
 
 
 if __name__ == "__main__":
