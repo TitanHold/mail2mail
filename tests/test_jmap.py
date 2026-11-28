@@ -314,6 +314,88 @@ class TestJmapRFCCompliance(unittest.TestCase):
         with self.assertRaises(mail2jmap.JmapError):
             session.request("GET", "ftp://example.com/jmap")
 
+    def test_jmap_refuses_plaintext_http_off_loopback(self) -> None:
+        """Verify plaintext http:// Bearer token requests are refused off-loopback."""
+        session = mail2jmap.JmapSession("http://api.fastmail.com/jmap/session", token="fmu1-secret")
+        with self.assertRaises(mail2jmap.JmapError) as ctx:
+            session.connect()
+        self.assertIn("non-loopback", str(ctx.exception))
+
+        # Spoofed loopback prefixes must also be rejected
+        for bad_url in (
+            "http://localhost.evil.com/jmap/session",
+            "http://127.0.0.1.evil.com/jmap/session",
+            "http://192.168.1.50/jmap/session",
+        ):
+            with self.assertRaises(mail2jmap.JmapError):
+                session.request("GET", bad_url)
+
+    def test_jmap_refuses_insecure_tls_off_loopback_allows_loopback(self) -> None:
+        """Verify --insecure / CERT_NONE is refused off-loopback and permitted only on loopback."""
+        remote_session = mail2jmap.JmapSession(
+            "https://api.fastmail.com/jmap/session",
+            token="fmu1-secret",
+            insecure=True,
+        )
+        with self.assertRaises(mail2jmap.JmapError) as ctx:
+            remote_session._create_ssl_context("api.fastmail.com")
+        self.assertIn("non-loopback", str(ctx.exception))
+
+        with self.assertRaises(mail2jmap.JmapError):
+            remote_session.connect()
+
+        for loopback_host in ("127.0.0.1", "localhost", "::1"):
+            local_session = mail2jmap.JmapSession(
+                f"https://{loopback_host}/jmap/session",
+                token="mock-token",
+                insecure=True,
+            )
+            ssl_ctx = local_session._create_ssl_context(loopback_host)
+            self.assertEqual(ssl_ctx.verify_mode, mail2jmap.ssl.CERT_NONE)
+
+    def test_jmap_rejects_crlf_and_control_chars(self) -> None:
+        """Verify CR/LF and control characters in URLs or tokens are rejected."""
+        session = mail2jmap.JmapSession(
+            f"http://127.0.0.1:{self.port}/jmap/session",
+            token="bad-token\r\nX-Injected: 1",
+        )
+        with self.assertRaises(mail2jmap.JmapError):
+            session.connect()
+
+        good_tok_session = mail2jmap.JmapSession(
+            f"http://127.0.0.1:{self.port}/jmap/session\r\nX-Evil: 1",
+            token="mock-token",
+        )
+        with self.assertRaises(mail2jmap.JmapError):
+            good_tok_session.connect()
+
+    def test_jmap_env_var_token_fallback_and_repr_redaction(self) -> None:
+        """Verify MAIL2MAIL_JMAP_TOKEN env fallback works via CLI and repr redacts secrets."""
+        session_url = f"http://127.0.0.1:{self.port}/jmap/session"
+        out_mbox = os.path.join(self.temp_dir, "env_token.mbox")
+
+        prev = os.environ.get("MAIL2MAIL_JMAP_TOKEN")
+        os.environ["MAIL2MAIL_JMAP_TOKEN"] = "env-secret-jmap-token"
+        try:
+            session = mail2jmap.JmapSession(session_url)
+            self.assertEqual(session.token, "env-secret-jmap-token")
+            self.assertNotIn("env-secret-jmap-token", repr(session))
+            self.assertIn("<REDACTED>", repr(session))
+
+            mail2jmap.main([
+                "--session-url", session_url,
+                "--out", out_mbox,
+            ])
+        finally:
+            if prev is None:
+                os.environ.pop("MAIL2MAIL_JMAP_TOKEN", None)
+            else:
+                os.environ["MAIL2MAIL_JMAP_TOKEN"] = prev
+
+        self.assertTrue(os.path.isfile(out_mbox))
+        records = list(mail_formats.iter_mail_records(out_mbox))
+        self.assertEqual(len(records), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

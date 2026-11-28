@@ -302,6 +302,52 @@ class TestMailFormats(unittest.TestCase):
         self.assertNotIn(".", tar_recs[0].folder_parts)
         self.assertEqual(tar_recs[0].folder_parts, ["Archive", "2026"])
 
+    def test_zip_olm_and_gzip_bomb_limits_rejected(self):
+        from unittest import mock
+
+        # 1. Oversized deflated ZIP entry exceeding MAX_ARCHIVE_ENTRY_BYTES
+        zip_bomb_path = os.path.join(self.tmpdir, "bomb.zip")
+        with zipfile.ZipFile(zip_bomb_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("Inbox/huge.eml", b"From: a@example.com\r\nSubject: Bomb\r\n\r\n" + (b"A" * 4096))
+
+        with mock.patch.object(mail_formats, "MAX_ARCHIVE_ENTRY_BYTES", 1024):
+            with self.assertRaises(ValueError) as ctx:
+                list(mail_formats.iter_mail_records(zip_bomb_path))
+            self.assertIn("exceeds maximum allowed size", str(ctx.exception))
+
+        # 2. Cumulative multi-entry ZIP total cap
+        multi_zip_path = os.path.join(self.tmpdir, "multi.zip")
+        with zipfile.ZipFile(multi_zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            payload = b"From: a@example.com\r\nSubject: Part\r\n\r\n" + (b"B" * 600)
+            zf.writestr("Inbox/1.eml", payload)
+            zf.writestr("Inbox/2.eml", payload)
+            zf.writestr("Inbox/3.eml", payload)
+
+        with mock.patch.object(mail_formats, "MAX_ARCHIVE_ENTRY_BYTES", 1024), \
+             mock.patch.object(mail_formats, "MAX_ARCHIVE_TOTAL_BYTES", 1000):
+            with self.assertRaises(ValueError) as ctx:
+                list(mail_formats.iter_mail_records(multi_zip_path))
+            self.assertIn("exceeds maximum allowed size", str(ctx.exception))
+
+        # 3. Oversized OLM entry cap
+        olm_bomb_path = os.path.join(self.tmpdir, "bomb.olm")
+        with zipfile.ZipFile(olm_bomb_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            big_xml = b"<emails><email><OPFMessageCopyBody>" + (b"X" * 4096) + b"</OPFMessageCopyBody></email></emails>"
+            zf.writestr("Accounts/a/com.microsoft.__Messages/Inbox/message_0001.xml", big_xml)
+
+        with mock.patch.object(mail_formats, "MAX_ARCHIVE_ENTRY_BYTES", 1024):
+            with self.assertRaises(ValueError):
+                list(mail_formats.iter_mail_records(olm_bomb_path))
+
+        # 4. Oversized gzip compressed file cap
+        gz_bomb_path = os.path.join(self.tmpdir, "bomb.eml.gz")
+        with gzip.open(gz_bomb_path, "wb") as gf:
+            gf.write(b"From: a@example.com\r\nSubject: GzBomb\r\n\r\n" + (b"Z" * 4096))
+
+        with mock.patch.object(mail_formats, "MAX_ARCHIVE_ENTRY_BYTES", 1024):
+            with self.assertRaises(ValueError):
+                list(mail_formats.iter_mail_records(gz_bomb_path))
+
 
 if __name__ == "__main__":
     unittest.main()

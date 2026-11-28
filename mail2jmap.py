@@ -43,6 +43,20 @@ from mail_formats import MailRecord, default_flags
 
 # Default Fastmail session URL
 FASTMAIL_SESSION_URL = "https://api.fastmail.com/jmap/session"
+MAX_JMAP_RESPONSE_BYTES = 64 * 1024 * 1024  # 64 MiB cap on HTTP responses
+
+
+def _is_loopback_host(host: Optional[str]) -> bool:
+    """Return True strictly for loopback hostnames/addresses (127.0.0.1, localhost, ::1)."""
+    if not host:
+        return False
+    normalized = host.strip().strip("[]").lower()
+    return normalized in ("127.0.0.1", "localhost", "::1")
+
+
+def _contains_control_chars(value: str) -> bool:
+    """Return True if value contains ASCII control characters (including CR/LF/NUL/DEL)."""
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
 
 
 class JmapError(Exception):
@@ -56,11 +70,11 @@ class JmapSession:
     def __init__(
         self,
         session_url: str,
-        token: str,
+        token: str = "",
         insecure: bool = False,
     ) -> None:
         self.session_url = session_url
-        self.token = token
+        self.token = token or os.environ.get("MAIL2MAIL_JMAP_TOKEN", "")
         self.insecure = insecure
         self.api_url: str = ""
         self.download_url: str = ""
@@ -70,9 +84,23 @@ class JmapSession:
         self.capabilities: Dict[str, Any] = {}
         self.raw_session: Dict[str, Any] = {}
 
-    def _create_ssl_context(self) -> ssl.SSLContext:
+    def __repr__(self) -> str:
+        return (
+            f"JmapSession(session_url={self.session_url!r}, "
+            f"token='<REDACTED>', insecure={self.insecure!r}, "
+            f"primary_account_id={self.primary_account_id!r})"
+        )
+
+    def _create_ssl_context(self, hostname: Optional[str] = None) -> ssl.SSLContext:
         ctx = ssl.create_default_context()
         if self.insecure:
+            target_host = hostname if hostname is not None else urllib.parse.urlparse(self.session_url).hostname
+            if not _is_loopback_host(target_host):
+                raise JmapError(
+                    f"Refusing --insecure (TLS certificate verification disabled) for non-loopback host "
+                    f"'{target_host}'; certificate verification may only be disabled for loopback hosts "
+                    f"(127.0.0.1, localhost, ::1)."
+                )
             ctx.check_hostname = False
             ctx.verify_mode = ssl.CERT_NONE
         return ctx
@@ -84,9 +112,23 @@ class JmapSession:
         json_data: Optional[Dict[str, Any]] = None,
     ) -> Tuple[int, Dict[str, Any]]:
         """Perform an HTTP request with JMAP Bearer Token authentication."""
+        if _contains_control_chars(method) or not method.strip():
+            raise JmapError("Invalid HTTP method: must not contain control characters or CR/LF.")
+        if _contains_control_chars(url) or any(ch.isspace() for ch in url):
+            raise JmapError("Invalid JMAP URL: must not contain control characters, CR/LF, or whitespace.")
+        if _contains_control_chars(self.token):
+            raise JmapError("Invalid JMAP Bearer token: must not contain control characters or CR/LF.")
+
         parsed = urllib.parse.urlparse(url)
-        if parsed.scheme.lower() not in ("https", "http") or not parsed.netloc:
+        scheme = parsed.scheme.lower()
+        if scheme not in ("https", "http") or not parsed.netloc or not parsed.hostname:
             raise JmapError(f"Unsupported or invalid JMAP URL scheme: {url}")
+
+        if scheme == "http" and not _is_loopback_host(parsed.hostname):
+            raise JmapError(
+                f"Refusing to send JMAP Bearer token over plaintext http:// to non-loopback host "
+                f"'{parsed.hostname}'; use https://."
+            )
 
         headers = {
             "Authorization": f"Bearer {self.token}",
@@ -99,15 +141,22 @@ class JmapSession:
             body_bytes = json.dumps(json_data).encode("utf-8")
 
         req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method)
-        ctx = self._create_ssl_context()
+        ctx = self._create_ssl_context(parsed.hostname)
 
         try:
             with urllib.request.urlopen(req, context=ctx, timeout=30) as resp:
                 status = resp.status
-                raw = resp.read().decode("utf-8")
+                raw_bytes = resp.read(MAX_JMAP_RESPONSE_BYTES + 1)
+                if len(raw_bytes) > MAX_JMAP_RESPONSE_BYTES:
+                    raise JmapError(
+                        f"JMAP HTTP response exceeded maximum allowed size ({MAX_JMAP_RESPONSE_BYTES} bytes)."
+                    )
+                raw = raw_bytes.decode("utf-8")
                 return status, json.loads(raw) if raw.strip() else {}
+        except JmapError:
+            raise
         except urllib.error.HTTPError as e:
-            raw_err = e.read().decode("utf-8", errors="replace")
+            raw_err = e.read(65536).decode("utf-8", errors="replace")
             raise JmapError(f"HTTP {e.code} ({e.reason}): {raw_err}") from e
         except Exception as e:
             raise JmapError(f"Network error communicating with JMAP server: {e}") from e
@@ -617,8 +666,8 @@ def main(argv: Optional[List[str]] = None) -> None:
     )
     parser.add_argument(
         "--token",
-        required=True,
-        help="JMAP API Bearer token (e.g. Fastmail API token)",
+        default=None,
+        help="JMAP API Bearer token (e.g. Fastmail API token; falls back to MAIL2MAIL_JMAP_TOKEN env var)",
     )
     parser.add_argument(
         "--out", "-o",
@@ -641,16 +690,20 @@ def main(argv: Optional[List[str]] = None) -> None:
     parser.add_argument(
         "--insecure",
         action="store_true",
-        help="Disable SSL/TLS certificate verification (for testing/local development)",
+        help="Disable SSL/TLS certificate verification (loopback 127.0.0.1/localhost/::1 only)",
     )
 
     args = parser.parse_args(argv)
+    token = args.token if args.token is not None else os.environ.get("MAIL2MAIL_JMAP_TOKEN", "")
+    if not token:
+        parser.error("JMAP API token is required via --token or MAIL2MAIL_JMAP_TOKEN environment variable.")
+
     folder_list = [f.strip() for f in args.folders.split(",") if f.strip()] if args.folders else None
 
     try:
         count = export_jmap(
             session_url=args.session_url,
-            token=args.token,
+            token=token,
             output=args.out,
             folders=folder_list,
             checkpoint_file=args.checkpoint,

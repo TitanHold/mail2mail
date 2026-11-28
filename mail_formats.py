@@ -50,6 +50,93 @@ import xml.etree.ElementTree as ET
 
 # ----------------------- Constants & Regexes -----------------------
 
+MAX_ARCHIVE_ENTRY_BYTES = 64 * 1024 * 1024     # 64 MiB per archive/compressed entry
+MAX_ARCHIVE_TOTAL_BYTES = 1024 * 1024 * 1024   # 1 GiB cumulative decompressed bytes per archive
+_DECOMPRESS_CHUNK_BYTES = 64 * 1024
+
+
+class ArchiveSizeLimitError(ValueError):
+    """Raised when a compressed file or archive exceeds decompressed byte safety limits."""
+
+
+def _read_bounded(
+    fp,
+    max_bytes: int,
+    label: str = "archive entry",
+    limit_kind: str = "entry",
+) -> bytes:
+    """Read bytes from a stream in bounded chunks without trusting declared archive header sizes."""
+    buf = bytearray()
+    remaining = max_bytes
+    while True:
+        to_read = min(_DECOMPRESS_CHUNK_BYTES, remaining + 1)
+        chunk = fp.read(to_read)
+        if not chunk:
+            break
+        if len(buf) + len(chunk) > max_bytes:
+            raise ArchiveSizeLimitError(
+                f"Decompressed {limit_kind} '{label}' exceeds maximum allowed size ({max_bytes} bytes)"
+            )
+        buf.extend(chunk)
+        remaining -= len(chunk)
+    return bytes(buf)
+
+
+def _read_zip_member_bounded(
+    zf: zipfile.ZipFile,
+    member: str,
+    max_entry_bytes: Optional[int] = None,
+    remaining_total: Optional[int] = None,
+) -> bytes:
+    """Safely read a ZIP member with per-entry and cumulative decompression byte caps."""
+    entry_limit = MAX_ARCHIVE_ENTRY_BYTES if max_entry_bytes is None else max_entry_bytes
+    effective_limit = entry_limit if remaining_total is None else min(entry_limit, max(0, remaining_total))
+    limit_kind = (
+        "archive total"
+        if remaining_total is not None and remaining_total < entry_limit
+        else "entry"
+    )
+    with zf.open(member, "r") as fp:
+        return _read_bounded(fp, effective_limit, label=member, limit_kind=limit_kind)
+
+
+class _BoundedStream:
+    """File-like wrapper enforcing a strict cumulative decompressed byte cap on streaming reads."""
+
+    def __init__(self, stream, max_bytes: int, label: str = "stream") -> None:
+        self._stream = stream
+        self._max_bytes = max(0, max_bytes)
+        self._label = label
+        self.bytes_read = 0
+
+    def _account(self, data: bytes) -> bytes:
+        self.bytes_read += len(data)
+        if self.bytes_read > self._max_bytes:
+            raise ArchiveSizeLimitError(
+                f"Decompressed stream '{self._label}' exceeds maximum allowed size ({self._max_bytes} bytes)"
+            )
+        return data
+
+    def read(self, size: int = -1) -> bytes:
+        remaining = self._max_bytes - self.bytes_read
+        req = (remaining + 1) if (size is None or size < 0) else min(size, remaining + 1)
+        return self._account(self._stream.read(req))
+
+    def readline(self, size: int = -1) -> bytes:
+        remaining = self._max_bytes - self.bytes_read
+        req = (remaining + 1) if (size is None or size < 0) else min(size, remaining + 1)
+        return self._account(self._stream.readline(req))
+
+    def __iter__(self):
+        return self
+
+    def __next__(self) -> bytes:
+        line = self.readline()
+        if not line:
+            raise StopIteration
+        return line
+
+
 MSG_FLAG_READ      = 0x0001
 MSG_FLAG_REPLIED   = 0x0002
 MSG_FLAG_MARKED    = 0x0004  # Flagged / Starred in Thunderbird
@@ -1272,6 +1359,18 @@ def iter_olm_records(
     namelist = zf.namelist()
     name_lookup = {n: n for n in namelist}
     name_lookup_lower = {n.lower(): n for n in namelist}
+    total_decompressed = [0]
+
+    def _read_member_checked(member_name: str) -> bytes:
+        remaining = MAX_ARCHIVE_TOTAL_BYTES - total_decompressed[0]
+        raw = _read_zip_member_bounded(
+            zf,
+            member_name,
+            max_entry_bytes=MAX_ARCHIVE_ENTRY_BYTES,
+            remaining_total=remaining,
+        )
+        total_decompressed[0] += len(raw)
+        return raw
 
     def _read_olm_attachment(url: str) -> Optional[bytes]:
         if not url:
@@ -1284,9 +1383,9 @@ def iter_olm_records(
         ]
         for cand in candidates:
             if cand in name_lookup:
-                return zf.read(name_lookup[cand])
+                return _read_member_checked(name_lookup[cand])
             if cand.lower() in name_lookup_lower:
-                return zf.read(name_lookup_lower[cand.lower()])
+                return _read_member_checked(name_lookup_lower[cand.lower()])
         return None
 
     for member in namelist:
@@ -1316,10 +1415,12 @@ def iter_olm_records(
             continue
 
         try:
-            xml_bytes = zf.read(member)
+            xml_bytes = _read_member_checked(member)
             if b"<!entity" in xml_bytes.lower():
                 continue
             root = ET.fromstring(xml_bytes)
+        except ArchiveSizeLimitError:
+            raise
         except Exception:
             continue
 
@@ -1968,11 +2069,14 @@ def _iter_records_from_bytes(
         try:
             decomp = None
             if fmt == "gz" or low.endswith(".gz"):
-                decomp = gzip.decompress(data)
+                with gzip.GzipFile(fileobj=io.BytesIO(data), mode="rb") as zfp:
+                    decomp = _read_bounded(zfp, MAX_ARCHIVE_ENTRY_BYTES, label=filename)
             elif fmt == "bz2" or low.endswith(".bz2"):
-                decomp = bz2.decompress(data)
+                with bz2.BZ2File(io.BytesIO(data), mode="rb") as zfp:
+                    decomp = _read_bounded(zfp, MAX_ARCHIVE_ENTRY_BYTES, label=filename)
             elif fmt == "xz" or low.endswith(".xz"):
-                decomp = lzma.decompress(data)
+                with lzma.LZMAFile(io.BytesIO(data), mode="rb") as zfp:
+                    decomp = _read_bounded(zfp, MAX_ARCHIVE_ENTRY_BYTES, label=filename)
             if decomp:
                 inner_name = os.path.splitext(filename)[0] if any(low.endswith(x) for x in (".gz", ".bz2", ".xz")) else filename
                 yield from _iter_records_from_bytes(
@@ -1986,6 +2090,8 @@ def _iter_records_from_bytes(
                     file_mtime=file_mtime,
                 )
                 return
+        except ArchiveSizeLimitError:
+            raise
         except Exception:
             pass
 
@@ -1998,6 +2104,8 @@ def _iter_records_from_bytes(
                 parse_gmail=parse_gmail,
             )
             return
+        except ArchiveSizeLimitError:
+            raise
         except Exception:
             pass
 
@@ -2010,6 +2118,8 @@ def _iter_records_from_bytes(
                 parse_gmail=parse_gmail,
             )
             return
+        except ArchiveSizeLimitError:
+            raise
         except Exception:
             pass
 
@@ -2143,6 +2253,7 @@ def iter_zip_or_olm_records(
             yield from iter_olm_records(zf, base_parts, include_deleted=include_deleted)
             return
 
+        total_decompressed = 0
         for member in names:
             if member.endswith("/"):
                 continue
@@ -2163,19 +2274,35 @@ def iter_zip_or_olm_records(
             if fname.lower().endswith((".mbox", ".mbx")):
                 try:
                     with zf.open(member, "r") as fp:
-                        yield from iter_mbox_stream(
-                            fp,
-                            folder_parts,
-                            os.path.splitext(fname)[0],
-                            include_deleted=include_deleted,
-                            parse_gmail=parse_gmail,
-                        )
+                        remaining = MAX_ARCHIVE_TOTAL_BYTES - total_decompressed
+                        bounded_fp = _BoundedStream(fp, min(MAX_ARCHIVE_ENTRY_BYTES, remaining), label=member)
+                        try:
+                            yield from iter_mbox_stream(
+                                bounded_fp,
+                                folder_parts,
+                                os.path.splitext(fname)[0],
+                                include_deleted=include_deleted,
+                                parse_gmail=parse_gmail,
+                            )
+                        finally:
+                            total_decompressed += bounded_fp.bytes_read
+                except ArchiveSizeLimitError:
+                    raise
                 except Exception:
                     pass
                 continue
 
             try:
-                data = zf.read(member)
+                remaining = MAX_ARCHIVE_TOTAL_BYTES - total_decompressed
+                data = _read_zip_member_bounded(
+                    zf,
+                    member,
+                    max_entry_bytes=MAX_ARCHIVE_ENTRY_BYTES,
+                    remaining_total=remaining,
+                )
+                total_decompressed += len(data)
+            except ArchiveSizeLimitError:
+                raise
             except Exception:
                 continue
             if not data:
@@ -2204,6 +2331,7 @@ def iter_tar_records(
     else:
         tf = tarfile.open(fileobj=tar_path_or_fileobj, mode="r:*")
 
+    total_decompressed = 0
     with tf:
         for member in tf:
             if not member.isfile() or member.size == 0:
@@ -2230,13 +2358,20 @@ def iter_tar_records(
                 if fobj is not None:
                     try:
                         with fobj:
-                            yield from iter_mbox_stream(
-                                fobj,
-                                folder_parts,
-                                os.path.splitext(fname)[0],
-                                include_deleted=include_deleted,
-                                parse_gmail=parse_gmail,
-                            )
+                            remaining = MAX_ARCHIVE_TOTAL_BYTES - total_decompressed
+                            bounded_fp = _BoundedStream(fobj, min(MAX_ARCHIVE_ENTRY_BYTES, remaining), label=member.name)
+                            try:
+                                yield from iter_mbox_stream(
+                                    bounded_fp,
+                                    folder_parts,
+                                    os.path.splitext(fname)[0],
+                                    include_deleted=include_deleted,
+                                    parse_gmail=parse_gmail,
+                                )
+                            finally:
+                                total_decompressed += bounded_fp.bytes_read
+                    except ArchiveSizeLimitError:
+                        raise
                     except Exception:
                         pass
                 continue
@@ -2245,7 +2380,11 @@ def iter_tar_records(
             if fobj is None:
                 continue
             with fobj:
-                data = fobj.read()
+                remaining = MAX_ARCHIVE_TOTAL_BYTES - total_decompressed
+                effective = min(MAX_ARCHIVE_ENTRY_BYTES, max(0, remaining))
+                limit_kind = "archive total" if remaining < MAX_ARCHIVE_ENTRY_BYTES else "entry"
+                data = _read_bounded(fobj, effective, label=member.name, limit_kind=limit_kind)
+                total_decompressed += len(data)
             if not data:
                 continue
 
@@ -2327,14 +2466,16 @@ def iter_file_records(
             if inner_low.endswith(".mbox") or fmt == "mbox":
                 f_parts = list(folder_parts) if folder_parts is not None else [clean_folder_segment(os.path.splitext(inner_name)[0] or "Inbox")]
                 with open_fn(lp, "rb") as zfp:
-                    yield from iter_mbox_stream(zfp, f_parts, os.path.splitext(inner_name)[0], include_deleted, parse_gmail=parse_gmail)
+                    bounded_zfp = _BoundedStream(zfp, MAX_ARCHIVE_TOTAL_BYTES, label=fname)
+                    yield from iter_mbox_stream(bounded_zfp, f_parts, os.path.splitext(inner_name)[0], include_deleted, parse_gmail=parse_gmail)
                 return
             if fmt == "mmdf":
                 with open_fn(lp, "rb") as zfp:
-                    yield from iter_mmdf_stream(zfp, default_folder, os.path.splitext(inner_name)[0], include_deleted)
+                    bounded_zfp = _BoundedStream(zfp, MAX_ARCHIVE_TOTAL_BYTES, label=fname)
+                    yield from iter_mmdf_stream(bounded_zfp, default_folder, os.path.splitext(inner_name)[0], include_deleted)
                 return
             with open_fn(lp, "rb") as zfp:
-                data = zfp.read()
+                data = _read_bounded(zfp, MAX_ARCHIVE_ENTRY_BYTES, label=fname)
             yield from _iter_records_from_bytes(
                 data,
                 default_folder,
@@ -2343,6 +2484,8 @@ def iter_file_records(
                 ext_flags=ext_flags,
                 parse_gmail=parse_gmail,
             )
+        except ArchiveSizeLimitError:
+            raise
         except Exception:
             pass
         return
