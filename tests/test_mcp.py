@@ -546,6 +546,333 @@ class TestMail2Mcp(unittest.TestCase):
             self.assertFalse(resps[1]["result"]["isError"])
             self.assertTrue(json.loads(resps[1]["result"]["content"][0]["text"])["dry_run"])
 
+    def test_initialize_advertises_guap_rollback_and_exact_5_tools(self):
+        init_resp = mail2mcp.handle_jsonrpc({
+            "jsonrpc": "2.0",
+            "id": 300,
+            "method": "initialize",
+            "params": {"protocolVersion": "2024-11-05"},
+        })
+        self.assertTrue(init_resp["result"]["capabilities"]["experimental"]["guapRollback"])
+        tools = mail2mcp.get_tools_manifest()
+        self.assertEqual(len(tools), 5)
+
+    def test_schema_validation_precedence_and_bool_int_guards(self):
+        # -32003 policy check MUST precede -32602 schema validation
+        for kwargs, args in [
+            ({}, {"source": 123}),
+            ({"dry_run_only": True}, {"source": 123}),
+            ({"allow_mutating": True}, {"source": 123, "confirm_destructive": "false"}),
+        ]:
+            resp = mail2mcp.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 301,
+                    "method": "tools/call",
+                    "params": {"name": "mail2mail_convert", "arguments": args},
+                },
+                **kwargs,
+            )
+            self.assertEqual(resp["error"]["code"], -32003, f"expected -32003 for {kwargs} / {args}: {resp}")
+
+        # dry_run=True MUST NOT bypass schema validation (-32602)
+        for tool_name, bad_args in [
+            ("mail2mail_sniff", {}),
+            ("mail2mail_sniff", {"path": None}),
+            ("mail2mail_convert", {"source": "a.mbox", "dry_run": True}),
+            ("mail2mail_convert", {"source": "a.mbox", "destination": "b.eml", "target_format": "zip", "dry_run": True}),
+            ("mail2mail_split", {"source": "a.mbox", "destination_dir": "out", "max_volume_mb": 0, "dry_run": True}),
+            ("mail2mail_split", {"source": "a.mbox", "destination_dir": "out", "max_volume_mb": -5, "dry_run": True}),
+            ("mail2mail_split", {"source": "a.mbox", "destination_dir": "out", "max_volume_mb": True, "dry_run": True}),
+            ("mail2mail_split", {"source": "a.mbox", "destination_dir": "out", "max_volume_mb": False, "dry_run": True}),
+            ("mail2mail_split", {"source": "a.mbox", "destination_dir": "out", "max_volume_mb": "100", "dry_run": True}),
+            ("mail2mail_split", {"source": "a.mbox", "destination_dir": "out", "max_volume_mb": 1.5, "dry_run": True}),
+        ]:
+            resp = mail2mcp.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 302,
+                    "method": "tools/call",
+                    "params": {"name": tool_name, "arguments": bad_args},
+                },
+                dry_run_only=True,
+            )
+            self.assertEqual(resp["error"]["code"], -32602, f"expected -32602 for {tool_name} {bad_args}: {resp}")
+
+        # Optional None is tolerated as absent, while required None is rejected
+        ok_dry = mail2mcp.handle_jsonrpc(
+            {
+                "jsonrpc": "2.0",
+                "id": 303,
+                "method": "tools/call",
+                "params": {
+                    "name": "mail2mail_split",
+                    "arguments": {
+                        "source": "a.mbox",
+                        "destination_dir": "out",
+                        "max_volume_mb": None,
+                        "target_format": None,
+                        "dry_run": True,
+                    },
+                },
+            },
+            dry_run_only=True,
+        )
+        self.assertFalse(ok_dry["result"]["isError"])
+
+        # Direct validator checks for enum bool!=1, minLength, minItems, items, additionalProperties
+        sub_schema = {
+            "type": "object",
+            "properties": {
+                "code": {"type": ["integer", "string"], "enum": [1, "ok"]},
+                "name": {"type": "string", "minLength": 2, "maxLength": 5},
+                "tags": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+            },
+            "required": ["code"],
+            "additionalProperties": False,
+        }
+        self.assertIsNone(mail2mcp._validate_against_schema(sub_schema, {"code": 1, "name": "ab", "tags": ["x"]}))
+        self.assertIsNotNone(mail2mcp._validate_against_schema(sub_schema, {"code": True}))
+        self.assertIsNotNone(mail2mcp._validate_against_schema(sub_schema, {"code": 1, "name": "a"}))
+        self.assertIsNotNone(mail2mcp._validate_against_schema(sub_schema, {"code": 1, "tags": []}))
+        self.assertIsNotNone(mail2mcp._validate_against_schema(sub_schema, {"code": 1, "tags": [42]}))
+        self.assertIsNotNone(mail2mcp._validate_against_schema(sub_schema, {"code": 1, "extra": 1}))
+
+    def test_guap_rollback_policy_matrix(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            target = os.path.join(tmpdir, "out.eml")
+            snap = {
+                "snapshot_id": "rb-m2m-1",
+                "action": "mail2mail_convert",
+                "target": target,
+                "captured_at_utc": "2026-12-01T00:00:00Z",
+                "before_state": {"destination": target, "dest_existed": False, "parent_existed": True},
+                "restore_hint": "Remove out.eml",
+                "restorable": True,
+            }
+            # ReadOnlyOnly -> -32003
+            self.assertEqual(
+                mail2mcp.handle_jsonrpc({
+                    "jsonrpc": "2.0",
+                    "id": 400,
+                    "method": "guap/rollback",
+                    "params": {"snapshot": snap, "confirm_destructive": True},
+                })["error"]["code"],
+                -32003,
+            )
+            # DryRunOnly: live -> -32003, dry_run=True -> ok
+            self.assertEqual(
+                mail2mcp.handle_jsonrpc(
+                    {"jsonrpc": "2.0", "id": 401, "method": "guap/rollback", "params": {"snapshot": snap}},
+                    dry_run_only=True,
+                )["error"]["code"],
+                -32003,
+            )
+            dry_rb = mail2mcp.handle_jsonrpc(
+                {"jsonrpc": "2.0", "id": 402, "method": "guap/rollback", "params": {"snapshot": snap, "dry_run": True}},
+                dry_run_only=True,
+            )
+            self.assertEqual(dry_rb["result"]["structuredContent"]["status"], "dry_run")
+
+            # AllowMutating without confirm_destructive -> -32003
+            self.assertEqual(
+                mail2mcp.handle_jsonrpc(
+                    {"jsonrpc": "2.0", "id": 403, "method": "guap/rollback", "params": {"snapshot": snap}},
+                    allow_mutating=True,
+                )["error"]["code"],
+                -32003,
+            )
+            # Non-restorable -> -32602
+            non_rest = dict(snap, restorable=False)
+            self.assertEqual(
+                mail2mcp.handle_jsonrpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 404,
+                        "method": "guap/rollback",
+                        "params": {"snapshot": non_rest, "confirm_destructive": True},
+                    },
+                    allow_mutating=True,
+                )["error"]["code"],
+                -32602,
+            )
+            # Unknown action -> -32601
+            unk = dict(snap, action="mail2mail_unknown")
+            self.assertEqual(
+                mail2mcp.handle_jsonrpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 405,
+                        "method": "guap/rollback",
+                        "params": {"snapshot": unk, "confirm_destructive": True},
+                    },
+                    allow_mutating=True,
+                )["error"]["code"],
+                -32601,
+            )
+
+    def test_guap_rollback_roundtrips_for_convert_audit_and_split(self):
+        if not os.path.exists(self.sample_mbox):
+            self.skipTest("sample_mailbox.mbox not found")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # 1. Convert round-trip (mbox -> eml dir + audit_log)
+            conv_dest = os.path.join(tmpdir, "conv_parent", "eml_out")
+            audit_log = os.path.join(tmpdir, "conv_audit.csv")
+            conv_resp = mail2mcp.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 500,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "mail2mail_convert",
+                        "arguments": {
+                            "source": self.sample_mbox,
+                            "destination": conv_dest,
+                            "target_format": "eml",
+                            "audit_log": audit_log,
+                            "confirm_destructive": True,
+                        },
+                    },
+                },
+                allow_mutating=True,
+            )
+            self.assertFalse(conv_resp["result"]["isError"])
+            conv_data = json.loads(conv_resp["result"]["content"][0]["text"])
+            self.assertTrue(os.path.isdir(conv_dest))
+            self.assertTrue(os.path.isfile(audit_log))
+            conv_snap = conv_data["rollback_snapshot"]
+            self.assertTrue(conv_snap["restorable"])
+
+            rb_conv = mail2mcp.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 501,
+                    "method": "guap/rollback",
+                    "params": {"snapshot": conv_snap, "confirm_destructive": True},
+                },
+                allow_mutating=True,
+            )
+            self.assertEqual(rb_conv["result"]["structuredContent"]["status"], "rolled_back")
+            self.assertFalse(os.path.exists(conv_dest))
+            self.assertFalse(os.path.exists(os.path.dirname(conv_dest)))
+            self.assertFalse(os.path.exists(audit_log))
+
+            # PST_REQUIRES_OUTLOOK marks rollback_snapshot non-restorable
+            with patch("mail2mcp.get_system_info", return_value={"pst_export_supported_locally": False}):
+                pst_resp = mail2mcp.handle_jsonrpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 502,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "mail2mail_convert",
+                            "arguments": {
+                                "source": self.sample_mbox,
+                                "destination": os.path.join(tmpdir, "out.pst"),
+                                "target_format": "pst",
+                                "confirm_destructive": True,
+                            },
+                        },
+                    },
+                    allow_mutating=True,
+                )
+            pst_data = json.loads(pst_resp["result"]["content"][0]["text"])
+            self.assertEqual(pst_data["error_type"], "PST_REQUIRES_OUTLOOK")
+            self.assertFalse(pst_data["rollback_snapshot"]["restorable"])
+
+            # 2. Audit round-trip (pre-existing CSV restored + read-only audit omits snapshot)
+            ro_audit = mail2mcp.handle_jsonrpc({
+                "jsonrpc": "2.0",
+                "id": 503,
+                "method": "tools/call",
+                "params": {"name": "mail2mail_audit", "arguments": {"path": self.sample_mbox}},
+            })
+            self.assertNotIn("rollback_snapshot", json.loads(ro_audit["result"]["content"][0]["text"]))
+
+            csv_path = os.path.join(tmpdir, "existing_audit.csv")
+            with open(csv_path, "w", encoding="utf-8") as f:
+                f.write("PREVIOUS,CSV\n")
+            audit_resp = mail2mcp.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 504,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "mail2mail_audit",
+                        "arguments": {
+                            "path": self.sample_mbox,
+                            "output_csv": csv_path,
+                            "confirm_destructive": True,
+                        },
+                    },
+                },
+                allow_mutating=True,
+            )
+            audit_data = json.loads(audit_resp["result"]["content"][0]["text"])
+            with open(csv_path, "r", encoding="utf-8") as f:
+                self.assertNotEqual(f.read(), "PREVIOUS,CSV\n")
+            rb_audit = mail2mcp.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 505,
+                    "method": "guap/rollback",
+                    "params": {"snapshot": audit_data["rollback_snapshot"], "confirm_destructive": True},
+                },
+                allow_mutating=True,
+            )
+            self.assertEqual(rb_audit["result"]["structuredContent"]["status"], "rolled_back")
+            with open(csv_path, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), "PREVIOUS,CSV\n")
+
+            # 3. Split round-trip (new destination_dir removed on live rollback)
+            split_dir = os.path.join(tmpdir, "split_rb_out")
+            split_resp = mail2mcp.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 506,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "mail2mail_split",
+                        "arguments": {
+                            "source": self.sample_mbox,
+                            "destination_dir": split_dir,
+                            "max_volume_mb": 5,
+                            "target_format": "mbox",
+                            "confirm_destructive": True,
+                        },
+                    },
+                },
+                allow_mutating=True,
+            )
+            split_data = json.loads(split_resp["result"]["content"][0]["text"])
+            self.assertTrue(os.path.isdir(split_dir))
+            self.assertGreater(len(split_data["rollback_snapshot"]["before_state"]["created_entries"]), 0)
+
+            rb_split_dry = mail2mcp.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 507,
+                    "method": "guap/rollback",
+                    "params": {"snapshot": split_data["rollback_snapshot"], "dry_run": True},
+                },
+                allow_mutating=True,
+            )
+            self.assertEqual(rb_split_dry["result"]["structuredContent"]["status"], "dry_run")
+            self.assertTrue(os.path.isdir(split_dir))
+
+            rb_split = mail2mcp.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 508,
+                    "method": "guap/rollback",
+                    "params": {"snapshot": split_data["rollback_snapshot"], "confirm_destructive": True},
+                },
+                allow_mutating=True,
+            )
+            self.assertEqual(rb_split["result"]["structuredContent"]["status"], "rolled_back")
+            self.assertFalse(os.path.exists(split_dir))
+
 
 if __name__ == "__main__":
     unittest.main()

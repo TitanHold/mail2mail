@@ -11,11 +11,17 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import itertools
 import json
+import math
 import os
 import platform
+import shutil
 import subprocess
 import sys
+import threading
+import time
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 import mail_audit
@@ -543,7 +549,7 @@ def get_tools_manifest() -> List[Dict[str, Any]]:
                 "properties": {
                     "source": {"type": "string", "description": "Source mailbox file or folder"},
                     "destination_dir": {"type": "string", "description": "Directory where split archives are created"},
-                    "max_volume_mb": {"type": "integer", "description": "Maximum size per volume in MB"},
+                    "max_volume_mb": {"type": "integer", "minimum": 1, "description": "Maximum size per volume in MB"},
                     "split_by": {"type": "string", "enum": ["size", "year"], "description": "Split mode"},
                     "target_format": {"type": "string", "enum": ["eml", "mbox", "pst"], "description": "Target format"},
                     "dry_run": {"type": "boolean", "description": "Preview split plan without writing files"},
@@ -553,6 +559,335 @@ def get_tools_manifest() -> List[Dict[str, Any]]:
             },
         },
     ]
+
+
+_SNAPSHOT_SEQ = itertools.count(1)
+_SNAPSHOT_LOCK = threading.Lock()
+_MAX_INLINE_BACKUP_BYTES = 4 * 1024 * 1024
+_ROLLBACK_ACTIONS = ("mail2mail_convert", "mail2mail_audit", "mail2mail_split")
+
+
+def _build_rollback_snapshot(
+    action: str,
+    target: str,
+    before_state: Dict[str, Any],
+    restore_hint: str,
+    restorable: bool = True,
+) -> Dict[str, Any]:
+    with _SNAPSHOT_LOCK:
+        seq = next(_SNAPSHOT_SEQ)
+    unix_ms = int(time.time() * 1000)
+    captured_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return {
+        "snapshot_id": f"rb-{unix_ms}-{seq:04d}",
+        "action": action,
+        "target": target,
+        "captured_at_utc": captured_at,
+        "before_state": before_state,
+        "restore_hint": restore_hint,
+        "restorable": bool(restorable),
+    }
+
+
+def _json_type_name(val: Any) -> str:
+    if val is None:
+        return "null"
+    if isinstance(val, bool):
+        return "boolean"
+    if isinstance(val, int):
+        return "integer"
+    if isinstance(val, float):
+        return "number"
+    if isinstance(val, str):
+        return "string"
+    if isinstance(val, list):
+        return "array"
+    if isinstance(val, dict):
+        return "object"
+    return type(val).__name__
+
+
+def _matches_json_type(expected: str, val: Any) -> bool:
+    if expected == "string":
+        return isinstance(val, str)
+    if expected == "integer":
+        return isinstance(val, int) and not isinstance(val, bool)
+    if expected == "number":
+        return isinstance(val, (int, float)) and not isinstance(val, bool) and (
+            isinstance(val, int) or math.isfinite(val)
+        )
+    if expected == "boolean":
+        return isinstance(val, bool)
+    if expected == "array":
+        return isinstance(val, list)
+    if expected == "object":
+        return isinstance(val, dict)
+    if expected == "null":
+        return val is None
+    return False
+
+
+def _json_equal(a: Any, b: Any) -> bool:
+    if isinstance(a, bool) or isinstance(b, bool):
+        return isinstance(a, bool) and isinstance(b, bool) and a is b
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_json_equal(x, y) for x, y in zip(a, b))
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_json_equal(a[k], b[k]) for k in a)
+    return a == b
+
+
+def _child_path(parent: str, key: str) -> str:
+    return f"$.{key}" if parent == "$" else f"{parent}.{key}"
+
+
+def _validate_against_schema(schema: Any, instance: Any, path: str = "$") -> Optional[str]:
+    if schema is True:
+        return None
+    if schema is False:
+        return f"value at '{path}' is disallowed by schema"
+    if not isinstance(schema, dict):
+        return None
+
+    if "type" in schema:
+        t = schema["type"]
+        if isinstance(t, str):
+            if not _matches_json_type(t, instance):
+                return f"expected type '{t}' at '{path}', got {_json_type_name(instance)}"
+        elif isinstance(t, list):
+            for entry in t:
+                if not isinstance(entry, str):
+                    return f"invalid schema 'type' array entry at '{path}'"
+            if not any(_matches_json_type(entry, instance) for entry in t):
+                return f"expected one of [{', '.join(t)}] at '{path}', got {_json_type_name(instance)}"
+        else:
+            return f"invalid schema 'type' constraint at '{path}'"
+
+    if "enum" in schema and isinstance(schema["enum"], list):
+        if not any(_json_equal(instance, allowed) for allowed in schema["enum"]):
+            return f"value at '{path}' must be one of the allowed enum values"
+
+    if isinstance(instance, (int, float)) and not isinstance(instance, bool):
+        if "minimum" in schema and isinstance(schema["minimum"], (int, float)) and not isinstance(schema["minimum"], bool):
+            if instance < schema["minimum"]:
+                return f"value {instance} at '{path}' is less than minimum {schema['minimum']}"
+        if "maximum" in schema and isinstance(schema["maximum"], (int, float)) and not isinstance(schema["maximum"], bool):
+            if instance > schema["maximum"]:
+                return f"value {instance} at '{path}' exceeds maximum {schema['maximum']}"
+    elif isinstance(instance, str):
+        if "minLength" in schema and isinstance(schema["minLength"], int) and not isinstance(schema["minLength"], bool):
+            if len(instance) < schema["minLength"]:
+                return f"string at '{path}' length {len(instance)} is less than minLength {schema['minLength']}"
+        if "maxLength" in schema and isinstance(schema["maxLength"], int) and not isinstance(schema["maxLength"], bool):
+            if len(instance) > schema["maxLength"]:
+                return f"string at '{path}' length {len(instance)} exceeds maxLength {schema['maxLength']}"
+    elif isinstance(instance, list):
+        if "minItems" in schema and isinstance(schema["minItems"], int) and not isinstance(schema["minItems"], bool):
+            if len(instance) < schema["minItems"]:
+                return f"array at '{path}' has {len(instance)} items, fewer than minItems {schema['minItems']}"
+        if "maxItems" in schema and isinstance(schema["maxItems"], int) and not isinstance(schema["maxItems"], bool):
+            if len(instance) > schema["maxItems"]:
+                return f"array at '{path}' has {len(instance)} items, exceeding maxItems {schema['maxItems']}"
+        if "items" in schema and (isinstance(schema["items"], dict) or isinstance(schema["items"], bool)):
+            for idx, item in enumerate(instance):
+                err = _validate_against_schema(schema["items"], item, f"{path}[{idx}]")
+                if err is not None:
+                    return err
+    elif isinstance(instance, dict):
+        required_keys = set()
+        req_list = schema.get("required")
+        if isinstance(req_list, list):
+            for req in req_list:
+                if isinstance(req, str):
+                    required_keys.add(req)
+                    if req not in instance or instance[req] is None:
+                        return f"missing or null required property '{_child_path(path, req)}'"
+        props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+        addl = schema.get("additionalProperties")
+        for key, val in instance.items():
+            cpath = _child_path(path, key)
+            if key in props:
+                if val is None and key not in required_keys:
+                    continue
+                err = _validate_against_schema(props[key], val, cpath)
+                if err is not None:
+                    return err
+            else:
+                if addl is False:
+                    return f"unexpected additional property '{cpath}'"
+                if isinstance(addl, dict):
+                    err = _validate_against_schema(addl, val, cpath)
+                    if err is not None:
+                        return err
+
+    return None
+
+
+def _capture_convert_prestate(args: Dict[str, Any]) -> Dict[str, Any]:
+    norm_dest = _safe_cli_path(args["destination"], "destination")
+    dest_existed = os.path.exists(norm_dest)
+    parent_dir = os.path.dirname(norm_dest)
+    parent_existed = os.path.exists(parent_dir) if parent_dir else True
+    audit_log_raw = args.get("audit_log")
+    norm_audit: Optional[str] = None
+    audit_existed = False
+    previous_audit_text: Optional[str] = None
+    if isinstance(audit_log_raw, str) and audit_log_raw.strip():
+        norm_audit = _safe_cli_path(audit_log_raw, "audit_log")
+        audit_existed = os.path.exists(norm_audit)
+        if audit_existed and os.path.isfile(norm_audit) and os.path.getsize(norm_audit) <= _MAX_INLINE_BACKUP_BYTES:
+            try:
+                with open(norm_audit, "r", encoding="utf-8") as f:
+                    previous_audit_text = f.read()
+            except OSError:
+                previous_audit_text = None
+    return {
+        "destination": norm_dest,
+        "dest_existed": dest_existed,
+        "parent_existed": parent_existed,
+        "target_format": args.get("target_format"),
+        "audit_log": norm_audit,
+        "audit_existed": audit_existed,
+        "previous_audit_text": previous_audit_text,
+    }
+
+
+def _capture_audit_prestate(args: Dict[str, Any]) -> Dict[str, Any]:
+    csv_path = _safe_cli_path(args["output_csv"].strip(), "output_csv")
+    csv_existed = os.path.exists(csv_path)
+    parent_dir = os.path.dirname(csv_path)
+    parent_existed = os.path.exists(parent_dir) if parent_dir else True
+    previous_csv_text: Optional[str] = None
+    if csv_existed and os.path.isfile(csv_path) and os.path.getsize(csv_path) <= _MAX_INLINE_BACKUP_BYTES:
+        try:
+            with open(csv_path, "r", encoding="utf-8") as f:
+                previous_csv_text = f.read()
+        except OSError:
+            previous_csv_text = None
+    return {
+        "output_csv": csv_path,
+        "csv_existed": csv_existed,
+        "parent_existed": parent_existed,
+        "previous_csv_text": previous_csv_text,
+    }
+
+
+def _capture_split_prestate(args: Dict[str, Any]) -> Dict[str, Any]:
+    norm_dest = _safe_cli_path(args["destination_dir"], "destination_dir")
+    dir_existed = os.path.exists(norm_dest)
+    preexisting_entries = sorted(os.listdir(norm_dest)) if os.path.isdir(norm_dest) else []
+    return {
+        "destination_dir": norm_dest,
+        "dir_existed": dir_existed,
+        "preexisting_entries": preexisting_entries,
+        "created_entries": [],
+    }
+
+
+def _execute_rollback(snapshot: Dict[str, Any], dry_run: bool) -> Dict[str, Any]:
+    action = snapshot["action"]
+    before_state = snapshot.get("before_state")
+    if not isinstance(before_state, dict):
+        raise ValueError("rollback snapshot 'before_state' must be an object")
+
+    if action == "mail2mail_convert":
+        raw_dest = before_state.get("destination") or snapshot.get("target")
+        norm_dest = _safe_cli_path(raw_dest, "destination")
+        dest_existed = bool(before_state.get("dest_existed", False))
+        parent_existed = bool(before_state.get("parent_existed", True))
+        audit_log = before_state.get("audit_log")
+        norm_audit = _safe_cli_path(audit_log, "audit_log") if isinstance(audit_log, str) and audit_log.strip() else None
+        audit_existed = bool(before_state.get("audit_existed", False))
+        previous_audit_text = before_state.get("previous_audit_text")
+        if dest_existed:
+            raise ValueError("cannot auto-rollback conversion over pre-existing destination")
+        if audit_existed and previous_audit_text is None:
+            raise ValueError("missing 'previous_audit_text' for pre-existing audit_log")
+
+        if not dry_run:
+            if os.path.isdir(norm_dest):
+                shutil.rmtree(norm_dest)
+            elif os.path.exists(norm_dest):
+                os.remove(norm_dest)
+            parent_dir = os.path.dirname(norm_dest)
+            if not parent_existed and parent_dir and os.path.isdir(parent_dir) and not os.listdir(parent_dir):
+                os.rmdir(parent_dir)
+            if norm_audit:
+                if audit_existed:
+                    with open(norm_audit, "w", encoding="utf-8") as f:
+                        f.write(previous_audit_text)
+                elif os.path.exists(norm_audit):
+                    os.remove(norm_audit)
+
+        return {
+            "status": "dry_run" if dry_run else "rolled_back",
+            "action": action,
+            "snapshot_id": snapshot.get("snapshot_id"),
+            "destination": norm_dest,
+            "dry_run": dry_run,
+        }
+
+    if action == "mail2mail_audit":
+        raw_csv = before_state.get("output_csv") or snapshot.get("target")
+        norm_csv = _safe_cli_path(raw_csv, "output_csv")
+        csv_existed = bool(before_state.get("csv_existed", False))
+        parent_existed = bool(before_state.get("parent_existed", True))
+        previous_csv_text = before_state.get("previous_csv_text")
+        if csv_existed and not isinstance(previous_csv_text, str):
+            raise ValueError("missing 'previous_csv_text' for pre-existing output_csv")
+
+        if not dry_run:
+            if csv_existed:
+                with open(norm_csv, "w", encoding="utf-8") as f:
+                    f.write(previous_csv_text)
+            else:
+                if os.path.exists(norm_csv):
+                    os.remove(norm_csv)
+                parent_dir = os.path.dirname(norm_csv)
+                if not parent_existed and parent_dir and os.path.isdir(parent_dir) and not os.listdir(parent_dir):
+                    os.rmdir(parent_dir)
+
+        return {
+            "status": "dry_run" if dry_run else "rolled_back",
+            "action": action,
+            "snapshot_id": snapshot.get("snapshot_id"),
+            "output_csv": norm_csv,
+            "dry_run": dry_run,
+        }
+
+    if action == "mail2mail_split":
+        raw_dir = before_state.get("destination_dir") or snapshot.get("target")
+        norm_dir = _safe_cli_path(raw_dir, "destination_dir")
+        dir_existed = bool(before_state.get("dir_existed", True))
+        created_entries = before_state.get("created_entries") or []
+        if not isinstance(created_entries, list):
+            raise ValueError("'created_entries' must be a list")
+        safe_entries: List[str] = []
+        for entry in created_entries:
+            if not isinstance(entry, str) or not entry or entry in (".", "..") or os.path.basename(entry) != entry:
+                raise ValueError(f"unsafe created_entries item: {entry!r}")
+            safe_entries.append(entry)
+
+        if not dry_run:
+            for entry in safe_entries:
+                target_entry = os.path.join(norm_dir, entry)
+                if os.path.isdir(target_entry):
+                    shutil.rmtree(target_entry)
+                elif os.path.exists(target_entry):
+                    os.remove(target_entry)
+            if not dir_existed and os.path.isdir(norm_dir) and not os.listdir(norm_dir):
+                os.rmdir(norm_dir)
+
+        return {
+            "status": "dry_run" if dry_run else "rolled_back",
+            "action": action,
+            "snapshot_id": snapshot.get("snapshot_id"),
+            "destination_dir": norm_dir,
+            "removed_entries": len(safe_entries),
+            "dry_run": dry_run,
+        }
+
+    raise ValueError(f"unsupported rollback action: {action}")
 
 
 def _is_mutating_call(name: str, args: Dict[str, Any]) -> bool:
@@ -631,7 +966,7 @@ def handle_jsonrpc(
             "id": req_id,
             "result": {
                 "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {"tools": {}},
+                "capabilities": {"tools": {}, "experimental": {"guapRollback": True}},
                 "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
             },
         }
@@ -676,19 +1011,61 @@ def handle_jsonrpc(
                 "error": policy_err,
             }
 
+        tool_def = next((t for t in get_tools_manifest() if t.get("name") == name), None)
+        if tool_def is not None:
+            schema_err = _validate_against_schema(tool_def["inputSchema"], args)
+            if schema_err is not None:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": f"Invalid params: {schema_err}"},
+                }
+
         try:
             if _is_mutating_call(name, args) and args.get("dry_run") is True:
-                res = {
+                res: Dict[str, Any] = {
                     "dry_run": True,
                     "tool": name,
                     "applied": False,
                     "arguments": {k: v for k, v in args.items() if k != "confirm_destructive"},
                 }
+                if name == "mail2mail_convert":
+                    pre = _capture_convert_prestate(args)
+                    restorable = not pre["dest_existed"] and (
+                        not pre["audit_existed"] or pre["previous_audit_text"] is not None
+                    )
+                    res["rollback_snapshot"] = _build_rollback_snapshot(
+                        "mail2mail_convert",
+                        pre["destination"],
+                        pre,
+                        f"Remove converted output '{pre['destination']}'",
+                        restorable=restorable,
+                    )
+                elif name == "mail2mail_audit":
+                    pre = _capture_audit_prestate(args)
+                    restorable = not pre["csv_existed"] or pre["previous_csv_text"] is not None
+                    res["rollback_snapshot"] = _build_rollback_snapshot(
+                        "mail2mail_audit",
+                        pre["output_csv"],
+                        pre,
+                        f"Restore or remove audit CSV '{pre['output_csv']}'",
+                        restorable=restorable,
+                    )
+                elif name == "mail2mail_split":
+                    pre = _capture_split_prestate(args)
+                    res["rollback_snapshot"] = _build_rollback_snapshot(
+                        "mail2mail_split",
+                        pre["destination_dir"],
+                        pre,
+                        f"Remove split volumes created in '{pre['destination_dir']}'",
+                        restorable=True,
+                    )
             elif name == "mail2mail_info":
                 res = get_system_info()
             elif name == "mail2mail_sniff":
                 res = classify_mailbox_format(args["path"])
             elif name == "mail2mail_convert":
+                pre = _capture_convert_prestate(args)
                 res = run_convert(
                     source=args["source"],
                     destination=args["destination"],
@@ -698,7 +1075,25 @@ def handle_jsonrpc(
                     until=args.get("until"),
                     audit_log=args.get("audit_log"),
                 )
+                succeeded = res.get("status") == "success"
+                restorable = succeeded and not pre["dest_existed"] and (
+                    not pre["audit_existed"] or pre["previous_audit_text"] is not None
+                )
+                hint = (
+                    f"Remove converted output '{pre['destination']}'"
+                    if restorable
+                    else f"No automatic rollback available for '{pre['destination']}'"
+                )
+                res["rollback_snapshot"] = _build_rollback_snapshot(
+                    "mail2mail_convert",
+                    pre["destination"],
+                    pre,
+                    hint,
+                    restorable=restorable,
+                )
             elif name == "mail2mail_audit":
+                is_mut = _is_mutating_call(name, args)
+                pre = _capture_audit_prestate(args) if is_mut else None
                 res = run_audit(
                     path=args["path"],
                     output_csv=args.get("output_csv"),
@@ -706,13 +1101,43 @@ def handle_jsonrpc(
                     examiner=args.get("examiner", "Autonomous Agent"),
                     bates_prefix=args.get("bates_prefix"),
                 )
+                if pre is not None:
+                    succeeded = res.get("status") == "success"
+                    restorable = succeeded and (not pre["csv_existed"] or pre["previous_csv_text"] is not None)
+                    res["rollback_snapshot"] = _build_rollback_snapshot(
+                        "mail2mail_audit",
+                        pre["output_csv"],
+                        pre,
+                        f"Restore or remove audit CSV '{pre['output_csv']}'",
+                        restorable=restorable,
+                    )
             elif name == "mail2mail_split":
+                pre = _capture_split_prestate(args)
                 res = run_split(
                     source=args["source"],
                     destination_dir=args["destination_dir"],
                     max_volume_mb=args.get("max_volume_mb", 20000),
                     split_by=args.get("split_by", "size"),
                     target_format=args.get("target_format", "eml"),
+                )
+                succeeded = res.get("status") == "success"
+                if succeeded and os.path.isdir(pre["destination_dir"]):
+                    pre_set = set(pre["preexisting_entries"])
+                    pre["created_entries"] = [
+                        e for e in sorted(os.listdir(pre["destination_dir"])) if e not in pre_set
+                    ]
+                restorable = succeeded
+                hint = (
+                    f"Remove {len(pre['created_entries'])} split entry/entries in '{pre['destination_dir']}'"
+                    if restorable
+                    else f"No automatic rollback available for '{pre['destination_dir']}'"
+                )
+                res["rollback_snapshot"] = _build_rollback_snapshot(
+                    "mail2mail_split",
+                    pre["destination_dir"],
+                    pre,
+                    hint,
+                    restorable=restorable,
                 )
             else:
                 return {
@@ -737,6 +1162,120 @@ def handle_jsonrpc(
                     "content": [{"type": "text", "text": f"Error: {e}"}],
                     "isError": True,
                 },
+            }
+
+    if method == "guap/rollback":
+        if req_id is None:
+            return None
+        mode = resolve_policy_mode(allow_mutating=allow_mutating, dry_run_only=dry_run_only)
+        if mode == POLICY_READ_ONLY_ONLY:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32003,
+                    "message": "SAFETY REFUSAL: guap/rollback is blocked under ReadOnlyOnly policy",
+                },
+            }
+        if not isinstance(raw_params, dict):
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": "Invalid params: guap/rollback requires a 'params' object"},
+            }
+        snapshot = raw_params.get("snapshot")
+        if not isinstance(snapshot, dict):
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": "Invalid params: guap/rollback requires 'params.snapshot' object"},
+            }
+        action = snapshot.get("action")
+        if not isinstance(action, str) or not action.strip():
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": "Invalid params: rollback snapshot 'action' must be a non-empty string"},
+            }
+        if snapshot.get("restorable") is not True:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32602,
+                    "message": f"Invalid params: rollback snapshot '{snapshot.get('snapshot_id', '')}' is marked non-restorable",
+                },
+            }
+        raw_dry_run = raw_params.get("dry_run")
+        if raw_dry_run is None:
+            dry_run = False
+        elif isinstance(raw_dry_run, bool):
+            dry_run = raw_dry_run
+        else:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": "Invalid params: 'dry_run' must be a boolean"},
+            }
+        raw_confirm = raw_params.get("confirm_destructive")
+        if raw_confirm is None:
+            confirm_destructive = False
+        elif isinstance(raw_confirm, bool):
+            confirm_destructive = raw_confirm
+        else:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": "Invalid params: 'confirm_destructive' must be a boolean"},
+            }
+
+        if mode == POLICY_DRY_RUN_ONLY and not dry_run:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32003,
+                    "message": f"SAFETY REFUSAL: guap/rollback for '{action}' requires dry_run=true under DryRunOnly policy",
+                },
+            }
+        if mode == POLICY_ALLOW_MUTATING and not dry_run and not confirm_destructive:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32003,
+                    "message": f"SAFETY REFUSAL: guap/rollback for '{action}' requires confirm_destructive=true under AllowMutating policy",
+                },
+            }
+        if action not in _ROLLBACK_ACTIONS:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32601, "message": f"Method not found: unknown rollback action '{action}'"},
+            }
+
+        try:
+            rb_res = _execute_rollback(snapshot, dry_run=dry_run)
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps(rb_res, indent=2)}],
+                    "structuredContent": rb_res,
+                    "isError": False,
+                },
+            }
+        except ValueError as exc:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": f"Invalid params: {exc}"},
+            }
+        except Exception as exc:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32603, "message": f"Rollback failed: {exc}"},
             }
 
     if req_id is None:
