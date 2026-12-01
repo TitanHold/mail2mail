@@ -22,31 +22,102 @@
     "5-tool JSON-RPC 2.0 stdio MCP server & native OS file/folder pickers"
   ],
   "mcp_tools_count": 5,
+  "target_mode": "dual",
+  "supported_os": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "requires_elevation_live": false,
+  "offline_args": [
+    "--src"
+  ],
+  "unavailable_reason_offline": null,
   "tools": [
     {
       "id": "mail2mail_info",
       "readOnly": true,
-      "summary": "Inspect system environment, Python version, platform, Outlook COM availability, and supported formats."
+      "summary": "Inspect system environment, Python version, platform, Outlook COM availability, and supported formats.",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Inspects live host Python runtime, platform, and Outlook MAPI COM availability."
     },
     {
       "id": "mail2mail_sniff",
       "readOnly": true,
-      "summary": "Inspect magic bytes and classify mailbox format (PST, MSG, MBOX, EML, EMLX, OLM, Maildir, Thunderbird, etc.)."
+      "summary": "Inspect magic bytes and classify mailbox format (PST, MSG, MBOX, EML, EMLX, OLM, Maildir, Thunderbird, etc.).",
+      "target_mode": "dual",
+      "is_mutating": false,
+      "offline_args": [
+        "--src"
+      ],
+      "supported_os": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": null
     },
     {
       "id": "mail2mail_convert",
       "readOnly": false,
-      "summary": "Convert mailbox between formats (EML, MBOX, PST) with optional deduplication and date filtering."
+      "summary": "Convert mailbox between formats (EML, MBOX, PST) with optional deduplication and date filtering.",
+      "target_mode": "dual",
+      "is_mutating": true,
+      "offline_args": [
+        "--src",
+        "--out-dir"
+      ],
+      "supported_os": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": null
     },
     {
       "id": "mail2mail_audit",
       "readOnly": true,
-      "summary": "Forensic audit: computes cryptographic SHA-256 item hashes, Bates numbering, and CSV manifest."
+      "summary": "Forensic audit: computes cryptographic SHA-256 item hashes, Bates numbering, and CSV manifest.",
+      "target_mode": "dual",
+      "is_mutating": false,
+      "offline_args": [
+        "--src"
+      ],
+      "supported_os": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": null
     },
     {
       "id": "mail2mail_split",
       "readOnly": false,
-      "summary": "Split large mailbox into volume chunks by size or year while preserving folder hierarchies."
+      "summary": "Split large mailbox into volume chunks by size or year while preserving folder hierarchies.",
+      "target_mode": "dual",
+      "is_mutating": true,
+      "offline_args": [
+        "--src",
+        "--out-dir"
+      ],
+      "supported_os": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": null
     }
   ]
 }
