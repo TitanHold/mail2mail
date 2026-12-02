@@ -19,7 +19,7 @@ Welcome to the **Mailbox Migration & Protocol Engineering Wiki** for [`mail2mail
 ### 2. Modern Protocols & Alternative Pathways
 * **[Alternative Export Pathways](Alternative-Export-Pathways)**: Bypassing IMAP bottlenecks completely via modern APIs (JMAP, Microsoft Graph, Gmail REST), official bulk archives (Google Takeout, Apple Privacy, Yahoo Privacy), and local client caches (`.ost`, `.emlx`).
 * **[JMAP Protocol Specification](JMAP-Protocol-Specification)**: Overview of RFC 8620 (JMAP Core) and RFC 8621 (JMAP Mail) and why JMAP is vastly superior to IMAP for high-volume exports.
-* **[Model Context Protocol (MCP)](Model-Context-Protocol-MCP)**: Policy-gated JSON-RPC 2.0 `stdio` MCP tool server (`mail2mcp.py`, `3` read-only + `2` mutating tools, default `ReadOnlyOnly` `-32003`) for Claude Desktop, Cursor, and Google Antigravity.
+* **[Model Context Protocol (MCP)](Model-Context-Protocol-MCP)**: Policy-gated JSON-RPC 2.0 `stdio` MCP tool server (`mail2mcp.py`, `3` read-only + `2` mutating tools, default `ReadOnlyOnly` `-32003`, stdlib schema validation, and `guap/rollback` output cleanup) for Claude Desktop, Cursor, and Google Antigravity.
 
 ### 3. Engineering & Client Tuning
 * **[Migration Best Practices & Tuning](Migration-Best-Practices-and-Tuning)**: Algorithmic mitigation strategies, adaptive exponential backoff, concurrency clamping, UID range paging, and non-destructive inspection (`BODY.PEEK[]`).

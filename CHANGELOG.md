@@ -10,6 +10,10 @@ and releases follow **GUAP Policy G10** (`YYYY.MM.DD-<h4 >` Git tags; PEP 440 / 
 ## [Unreleased]
 
 ### Added & Changed
+- **MCP Stdlib Schema Validation & `guap/rollback` (`mail2mcp.py`)**:
+  - Advertises `capabilities.experimental.guapRollback = true` in `initialize` while preserving the exact 5-tool surface (`3` read-only + `2` mutating).
+  - Adds zero-dependency stdlib JSON Schema validation (`_validate_against_schema`) executed after `-32003` `_enforce_policy` checks (ensuring `-32003` policy refusal precedes `-32602` invalid params) and aligns `mail2mail_split` schema with `"minimum": 1` on `max_volume_mb`.
+  - Emits `rollback_snapshot` payloads (`_build_rollback_snapshot`) and handles `guap/rollback` compensating restores (with `dry_run` preview and policy matrix checks) for `mail2mail_convert` (output + `audit_log` up to `4 MiB`), `mail2mail_split` (newly created volume entries & empty dir cleanup), and `mail2mail_audit` (`output_csv` restore/cleanup up to `4 MiB`).
 - **Automated Security Scanning, Policy G10 Releases & MCP Policy Hardening**: Added `.github/workflows/codeql.yml` (CodeQL static analysis for Python and GitHub Actions), aligned `.github/workflows/release.yml` to Policy G10 (`YYYY.MM.DD-<h4 >`) tags with protected `release-approval` environments, and enforced default `ReadOnlyOnly` (`-32003`) / `--dry-run-only` / `--allow-mutating` + `confirm_destructive` policy gates across all 5 MCP tools (`3` read-only + `2` mutating).
 
 ### Fixed

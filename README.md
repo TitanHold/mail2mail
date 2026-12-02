@@ -350,12 +350,14 @@ Key JMAP Capabilities:
 
 ### 6) Model Context Protocol (MCP) Server for AI Agents (`mail2mail mcp` or `mail2mcp.py`)
 
-`mail2mail` includes a built-in policy-gated [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server allowing LLM agents (Claude Desktop, Cursor, Google Antigravity, AutoGPT) to inspect, classify, convert, audit, and split mailbox archives over standard JSON-RPC 2.0 stdio (**5 total tools: `3` read-only + `2` mutating**).
+`mail2mail` includes a built-in policy-gated [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server allowing LLM agents (Claude Desktop, Cursor, Google Antigravity, AutoGPT) to inspect, classify, convert, audit, and split mailbox archives over standard JSON-RPC 2.0 stdio (**5 total tools: `3` read-only + `2` mutating; exact tool count unchanged**) and advertising `capabilities.experimental.guapRollback = true` in `initialize`.
 
-#### Policy Modes & `-32003` Safety Gating
+#### Policy Modes, Stdlib Schema Validation & `guap/rollback`
 - **Default (`ReadOnlyOnly`)**: All **3 read-only tools** execute freely. Disk-writing tools (`mail2mail_convert`, `mail2mail_split`) and `mail2mail_audit` with `output_csv` are **refused with JSON-RPC error `-32003` (`SAFETY REFUSAL`)**.
 - **`--dry-run-only` (`DryRunOnly`)**: Permits `dry_run: true` previews while denying all live disk writes (`-32003`); takes fail-safer precedence over `--allow-mutating`.
 - **`--allow-mutating` (`AllowMutating`)**: Permits disk-writing tools/flags only when `confirm_destructive: true` is passed explicitly (otherwise returns `-32003`).
+- **Policy-First Stdlib Schema Validation (`-32003` before `-32602`)**: `mail2mcp.py` implements a zero-dependency Python stdlib JSON Schema validator (`_validate_against_schema`) executed **after** `-32003` `_enforce_policy` checks (and enforces `"minimum": 1` on `mail2mail_split` `max_volume_mb`).
+- **`RollbackSnapshot` & `guap/rollback`**: `mail2mail_convert` (output cleanup + optional `audit_log` restore up to `4 MiB` when destination did not exist prior), `mail2mail_split` (removes newly created `created_entries` and empty newly created `destination_dir`), and `mail2mail_audit` (`output_csv` restore/cleanup up to `4 MiB`) emit `rollback_snapshot` payloads restored via `guap/rollback`.
 
 #### Exposed Agent Tools (`3` Read-Only + `2` Mutating):
 - **Read-Only (`3`)**:
