@@ -1,5 +1,7 @@
 # Mailbox Migration & Protocol Engineering Wiki (`mail2mail`)
 
+> **Status: Active Development — Not Ready for Public Use.** This project is under active pre-release development; APIs, CLI flags, schemas, and packaging may change without notice.
+
 Welcome to the **Mailbox Migration & Protocol Engineering Wiki** for [`mail2mail`](https://github.com/adpaolucci/mail2mail) (and its pure-Rust companion [`mail2rust`](https://github.com/adpaolucci/mail2rust)). This knowledge base provides comprehensive technical documentation on email protocols, server-side throttling behaviors, public provider rate limits, dedicated export endpoints, forensic auditing, and internal binary specifications.
 
 - **Repository:** <https://github.com/adpaolucci/mail2mail>
