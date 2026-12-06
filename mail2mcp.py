@@ -930,6 +930,35 @@ def _enforce_policy(
     return None
 
 
+def _enforce_rollback_policy(
+    params: Dict[str, Any],
+    allow_mutating: bool = False,
+    dry_run_only: bool = False,
+) -> Optional[Dict[str, Any]]:
+    mode = resolve_policy_mode(allow_mutating=allow_mutating, dry_run_only=dry_run_only)
+    if mode == POLICY_READ_ONLY_ONLY:
+        return {
+            "code": -32003,
+            "message": "SAFETY REFUSAL: guap/rollback is blocked under ReadOnlyOnly policy",
+        }
+    snapshot = params.get("snapshot")
+    action = snapshot.get("action") if isinstance(snapshot, dict) else None
+    action_label = f" for '{action.strip()}'" if isinstance(action, str) and action.strip() else ""
+    if mode == POLICY_DRY_RUN_ONLY:
+        if params.get("dry_run") is True:
+            return None
+        return {
+            "code": -32003,
+            "message": f"SAFETY REFUSAL: guap/rollback{action_label} requires dry_run=true under DryRunOnly policy",
+        }
+    if params.get("dry_run") is True or params.get("confirm_destructive") is True:
+        return None
+    return {
+        "code": -32003,
+        "message": f"SAFETY REFUSAL: guap/rollback{action_label} requires confirm_destructive=true under AllowMutating policy",
+    }
+
+
 def handle_jsonrpc(
     req: Any,
     allow_mutating: bool = False,
@@ -1167,15 +1196,17 @@ def handle_jsonrpc(
     if method == "guap/rollback":
         if req_id is None:
             return None
-        mode = resolve_policy_mode(allow_mutating=allow_mutating, dry_run_only=dry_run_only)
-        if mode == POLICY_READ_ONLY_ONLY:
+        params = raw_params or {}
+        policy_err = _enforce_rollback_policy(
+            params,
+            allow_mutating=allow_mutating,
+            dry_run_only=dry_run_only,
+        )
+        if policy_err is not None:
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "error": {
-                    "code": -32003,
-                    "message": "SAFETY REFUSAL: guap/rollback is blocked under ReadOnlyOnly policy",
-                },
+                "error": policy_err,
             }
         if not isinstance(raw_params, dict):
             return {
@@ -1229,24 +1260,6 @@ def handle_jsonrpc(
                 "error": {"code": -32602, "message": "Invalid params: 'confirm_destructive' must be a boolean"},
             }
 
-        if mode == POLICY_DRY_RUN_ONLY and not dry_run:
-            return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": {
-                    "code": -32003,
-                    "message": f"SAFETY REFUSAL: guap/rollback for '{action}' requires dry_run=true under DryRunOnly policy",
-                },
-            }
-        if mode == POLICY_ALLOW_MUTATING and not dry_run and not confirm_destructive:
-            return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": {
-                    "code": -32003,
-                    "message": f"SAFETY REFUSAL: guap/rollback for '{action}' requires confirm_destructive=true under AllowMutating policy",
-                },
-            }
         if action not in _ROLLBACK_ACTIONS:
             return {
                 "jsonrpc": "2.0",

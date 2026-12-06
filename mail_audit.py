@@ -41,15 +41,20 @@ _CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
 def csv_safe_cell(value: Any) -> Any:
     """Neutralize spreadsheet formula-injection triggers in string CSV cells."""
-    if isinstance(value, str) and value.startswith(_CSV_FORMULA_PREFIXES):
+    if isinstance(value, str) and (
+        value.startswith(_CSV_FORMULA_PREFIXES)
+        or value.lstrip(" \t").startswith(("=", "+", "-", "@"))
+    ):
         return f"'{value}"
     return value
 
 
 def _unescape_csv_cell(value: str) -> str:
     """Reverse csv_safe_cell escaping when reading persisted CSV manifest fields."""
-    if value.startswith("'") and len(value) > 1 and value[1] in _CSV_FORMULA_PREFIXES:
-        return value[1:]
+    if value.startswith("'") and len(value) > 1:
+        rest = value[1:]
+        if rest.startswith(_CSV_FORMULA_PREFIXES) or rest.lstrip(" \t").startswith(("=", "+", "-", "@")):
+            return rest
     return value
 
 
@@ -275,10 +280,16 @@ class AuditLogger:
                 else:
                     reader = csv.DictReader(f)
                     for row in reader:
-                        status = (row.get("status") or "").strip()
-                        if "status" not in row or not status or status.upper() == "SUCCESS":
-                            mid = _unescape_csv_cell((row.get("message_id") or "").strip())
-                            sha = (row.get("sha256") or "").strip()
+                        lower_row = {
+                            (k.strip().lower() if isinstance(k, str) else k): v
+                            for k, v in row.items()
+                        }
+                        status = (lower_row.get("status") or "").strip()
+                        if "status" not in lower_row or not status or status.upper() == "SUCCESS":
+                            raw_mid = lower_row.get("message_id") or ""
+                            raw_sha = lower_row.get("sha256") or lower_row.get("sha256_hash") or ""
+                            mid = _unescape_csv_cell(raw_mid.strip()).strip()
+                            sha = _unescape_csv_cell(raw_sha.strip()).strip()
                             if mid:
                                 completed.add(f"mid:{mid}")
                             if sha:

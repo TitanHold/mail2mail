@@ -238,6 +238,53 @@ class TestAuditAndLogging(unittest.TestCase):
         self.assertIn("mid:=msg123@example.com", completed)
         self.assertIn("sha256:" + ("a" * 64), completed)
 
+    def test_csv_safe_cell_leading_whitespace_and_mail2rust_headers(self):
+        from mail_audit import csv_safe_cell
+
+        self.assertEqual(csv_safe_cell("  =SUM(A1)"), "'  =SUM(A1)")
+        self.assertEqual(csv_safe_cell("\t +cmd"), "'\t +cmd")
+        self.assertEqual(csv_safe_cell("   -1+1"), "'   -1+1")
+        self.assertEqual(csv_safe_cell(" @evil"), "' @evil")
+        self.assertEqual(csv_safe_cell("  normal subject"), "  normal subject")
+
+        # mail2rust-eml ManifestWriter CSV headers (Message_ID / SHA256_Hash, no status column)
+        m2r_csv = os.path.join(self.tmpdir, "mail2rust_manifest.csv")
+        digest = "b" * 64
+        with open(m2r_csv, "w", encoding="utf-8", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow([
+                "Message_ID", "Date", "From", "To", "Subject",
+                "Size_Bytes", "Matched_Keywords", "Source_Container", "SHA256_Hash", "EML_File",
+            ])
+            writer.writerow([
+                "'  =lead@example.com", "2026-12-01", "a@example.com", "b@example.com",
+                "'  =HYPERLINK(\"http://evil\",\"Click\")", "100", "", "Inbox.mbox", digest, "000001.eml",
+            ])
+            writer.writerow([
+                "<upper@example.com>", "2026-12-01", "a@example.com", "b@example.com",
+                "Normal", "100", "", "Inbox.mbox", "c" * 64, "000002.eml",
+            ])
+
+        completed = AuditLogger.load_completed_keys(m2r_csv)
+        self.assertIn("mid:=lead@example.com", completed)
+        self.assertIn("mid:<upper@example.com>", completed)
+        self.assertIn(f"sha256:{digest}", completed)
+        self.assertIn("sha256:" + ("c" * 64), completed)
+
+        # Failed rows with capitalized Status header must still be excluded
+        mixed_csv = os.path.join(self.tmpdir, "mixed_headers.csv")
+        with open(mixed_csv, "w", encoding="utf-8", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(["Status", "Message_ID", "SHA256_Hash"])
+            writer.writerow(["SUCCESS", "<ok@example.com>", "d" * 64])
+            writer.writerow(["FAILED", "<fail@example.com>", "e" * 64])
+
+        mixed_completed = AuditLogger.load_completed_keys(mixed_csv)
+        self.assertIn("mid:<ok@example.com>", mixed_completed)
+        self.assertIn("sha256:" + ("d" * 64), mixed_completed)
+        self.assertNotIn("mid:<fail@example.com>", mixed_completed)
+        self.assertNotIn("sha256:" + ("e" * 64), mixed_completed)
+
 
 if __name__ == "__main__":
     unittest.main()

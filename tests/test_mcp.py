@@ -682,7 +682,7 @@ class TestMail2Mcp(unittest.TestCase):
                 )["error"]["code"],
                 -32003,
             )
-            # Non-restorable -> -32602
+            # Non-restorable -> -32602 (when policy permits execution/dry-run)
             non_rest = dict(snap, restorable=False)
             self.assertEqual(
                 mail2mcp.handle_jsonrpc(
@@ -695,6 +695,66 @@ class TestMail2Mcp(unittest.TestCase):
                     allow_mutating=True,
                 )["error"]["code"],
                 -32602,
+            )
+            # Policy gates (-32003) MUST precede restorable (-32602) under ReadOnlyOnly, DryRunOnly, and AllowMutating
+            self.assertEqual(
+                mail2mcp.handle_jsonrpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 4041,
+                        "method": "guap/rollback",
+                        "params": {"snapshot": non_rest, "confirm_destructive": True},
+                    },
+                )["error"]["code"],
+                -32003,
+            )
+            self.assertEqual(
+                mail2mcp.handle_jsonrpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 4042,
+                        "method": "guap/rollback",
+                        "params": {"snapshot": non_rest},
+                    },
+                    dry_run_only=True,
+                )["error"]["code"],
+                -32003,
+            )
+            self.assertEqual(
+                mail2mcp.handle_jsonrpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 4043,
+                        "method": "guap/rollback",
+                        "params": {"snapshot": non_rest, "dry_run": False},
+                    },
+                    dry_run_only=True,
+                )["error"]["code"],
+                -32003,
+            )
+            self.assertEqual(
+                mail2mcp.handle_jsonrpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 4044,
+                        "method": "guap/rollback",
+                        "params": {"snapshot": non_rest, "dry_run": True},
+                    },
+                    dry_run_only=True,
+                )["error"]["code"],
+                -32602,
+            )
+            self.assertEqual(
+                mail2mcp.handle_jsonrpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 4045,
+                        "method": "guap/rollback",
+                        "params": {"snapshot": non_rest},
+                    },
+                    allow_mutating=True,
+                )["error"]["code"],
+                -32003,
             )
             # Unknown action -> -32601
             unk = dict(snap, action="mail2mail_unknown")
