@@ -1308,6 +1308,33 @@ def _get_msg_prop_bin(ole: _Ole2Reader, prefix: str, prop_id_hex: str) -> bytes:
     return b""
 
 
+def _msg_props_header_size(prefix: str) -> int:
+    """
+    Size of the __properties_version1.0 header for the object stored at `prefix`
+    ([MS-OXMSG] 2.4.1): 32 bytes for the top-level message, 8 bytes for recipient
+    and attachment objects, 24 bytes for an embedded message object.
+    """
+    if not prefix:
+        return 32
+    last = prefix.rsplit("/", 1)[-1].upper()
+    if last.startswith(("__RECIP_VERSION1.0_#", "__ATTACH_VERSION1.0_#")):
+        return 8
+    return 24
+
+
+def _msg_child_storages(ole: _Ole2Reader, prefix: str, storage_prefix: str) -> List[str]:
+    """Full paths of the storages named `storage_prefix*` directly under `prefix`."""
+    base = f"{prefix}/" if prefix else ""
+    found: Set[str] = set()
+    for p in ole.streams:
+        if not p.upper().startswith(base.upper()):
+            continue
+        first = p[len(base):].split("/", 1)[0]
+        if first.upper().startswith(storage_prefix.upper()) and "/" in p[len(base):]:
+            found.add(base + first)
+    return sorted(found)
+
+
 def _parse_msg_fixed_props(ole: _Ole2Reader, prefix: str = "") -> Dict[int, int]:
     stream_name = f"{prefix}/__properties_version1.0" if prefix else "__properties_version1.0"
     raw = b""
@@ -1317,7 +1344,7 @@ def _parse_msg_fixed_props(ole: _Ole2Reader, prefix: str = "") -> Dict[int, int]
             break
     if not raw:
         return {}
-    hdr_size = 32 if not prefix else 24
+    hdr_size = _msg_props_header_size(prefix)
     if len(raw) < hdr_size:
         return {}
     props: Dict[int, int] = {}
@@ -1336,186 +1363,226 @@ def parse_msg_bytes(data: bytes, strict: bool = False) -> Tuple[bytes, Dict[str,
     """
     try:
         ole = _Ole2Reader(data)
-        fixed_props = _parse_msg_fixed_props(ole, "")
-
-        msg_flags = fixed_props.get(0x0E070003, 0x01) & 0xFFFFFFFF
-        flag_status = fixed_props.get(0x10900003, 0) & 0xFFFFFFFF
-        last_verb = fixed_props.get(0x10810003, 0) & 0xFFFFFFFF
-
-        flags = default_flags(
-            is_read=bool(msg_flags & 0x01),
-            is_replied=(last_verb in (102, 103)),
-            is_flagged=(flag_status == 2),
-            is_forwarded=(last_verb == 104),
-            is_deleted=False,
-        )
-
-        transport_headers = _get_msg_prop_str(ole, "", "007D")
-        subject = _get_msg_prop_str(ole, "", "0037")
-        body_text = _get_msg_prop_str(ole, "", "1000")
-        body_html = _get_msg_prop_str(ole, "", "1013")
-        if not body_html:
-            html_bin = _get_msg_prop_bin(ole, "", "1013")
-            if html_bin:
-                try:
-                    body_html = html_bin.decode("utf-8")
-                except UnicodeDecodeError:
-                    body_html = html_bin.decode("cp1252", errors="replace")
-
-        sender_name = _get_msg_prop_str(ole, "", "0C1A") or _get_msg_prop_str(ole, "", "0042")
-        sender_email = (
-            _get_msg_prop_str(ole, "", "5D01")
-            or _get_msg_prop_str(ole, "", "0C1F")
-            or _get_msg_prop_str(ole, "", "5D02")
-            or _get_msg_prop_str(ole, "", "0065")
-        )
-        msg_id = _get_msg_prop_str(ole, "", "1035")
-
-        recip_storages = sorted({
-            p.split("/")[0]
-            for p in ole.streams
-            if p.upper().startswith("__RECIP_VERSION1.0_#")
-        })
-        to_list: List[str] = []
-        cc_list: List[str] = []
-        bcc_list: List[str] = []
-        for r_prefix in recip_storages:
-            r_props = _parse_msg_fixed_props(ole, r_prefix)
-            r_type = r_props.get(0x0C150003, 1) & 0xFFFFFFFF
-            r_name = _get_msg_prop_str(ole, r_prefix, "3001")
-            r_email = _get_msg_prop_str(ole, r_prefix, "39FE") or _get_msg_prop_str(ole, r_prefix, "3003")
-            formatted = email.utils.formataddr((r_name, r_email)) if r_email else r_name
-            if not formatted:
-                continue
-            if r_type == 2:
-                cc_list.append(formatted)
-            elif r_type == 3:
-                bcc_list.append(formatted)
-            else:
-                to_list.append(formatted)
-
-        if not to_list:
-            disp_to = _get_msg_prop_str(ole, "", "0E04")
-            if disp_to:
-                to_list = [disp_to]
-        if not cc_list:
-            disp_cc = _get_msg_prop_str(ole, "", "0E03")
-            if disp_cc:
-                cc_list = [disp_cc]
-        if not bcc_list:
-            disp_bcc = _get_msg_prop_str(ole, "", "0E02")
-            if disp_bcc:
-                bcc_list = [disp_bcc]
-
-        date_str = ""
-        ft = fixed_props.get(0x0E060040) or fixed_props.get(0x00390040)
-        if ft and ft > 0:
-            try:
-                dt = datetime(1601, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=ft // 10)
-                if 1970 <= dt.year <= 2100:
-                    date_str = email.utils.format_datetime(dt)
-            except Exception:
-                pass
-
-        if not date_str and transport_headers:
-            m_date = re.search(r"(?im)^Date\s*:\s*([^\r\n]+)", transport_headers)
-            if m_date:
-                date_str = m_date.group(1).strip()
-
-        msg = EmailMessage()
-        clean_subject = _sanitize_header_value(subject)
-        if clean_subject:
-            msg["Subject"] = clean_subject
-        clean_sender_name = _sanitize_header_value(sender_name)
-        clean_sender_email = _sanitize_header_value(sender_email)
-        if clean_sender_email or clean_sender_name:
-            from_val = (
-                email.utils.formataddr((clean_sender_name, clean_sender_email))
-                if "@" in clean_sender_email
-                else (clean_sender_name or clean_sender_email)
-            )
-            from_val = _sanitize_header_value(from_val)
-            if from_val:
-                msg["From"] = from_val
-        elif transport_headers:
-            m_from = re.search(r"(?im)^From\s*:\s*([^\r\n]+)", transport_headers)
-            if m_from:
-                from_val = _sanitize_header_value(m_from.group(1))
-                if from_val:
-                    msg["From"] = from_val
-
-        if to_list:
-            to_val = _sanitize_header_value(", ".join(_sanitize_header_value(a) for a in to_list if _sanitize_header_value(a)))
-            if to_val:
-                msg["To"] = to_val
-        if cc_list:
-            cc_val = _sanitize_header_value(", ".join(_sanitize_header_value(a) for a in cc_list if _sanitize_header_value(a)))
-            if cc_val:
-                msg["Cc"] = cc_val
-        if bcc_list:
-            bcc_val = _sanitize_header_value(", ".join(_sanitize_header_value(a) for a in bcc_list if _sanitize_header_value(a)))
-            if bcc_val:
-                msg["Bcc"] = bcc_val
-        clean_date = _sanitize_header_value(date_str)
-        if clean_date:
-            msg["Date"] = clean_date
-        clean_msg_id = _sanitize_header_value(msg_id)
-        if clean_msg_id:
-            msg["Message-ID"] = clean_msg_id
-        msg["X-Mozilla-Status"] = flags_to_mozilla_status_hex(flags)
-
-        if body_text and body_html:
-            msg.set_content(body_text)
-            msg.add_alternative(body_html, subtype="html")
-        elif body_html:
-            msg.set_content(body_html, subtype="html")
-        else:
-            msg.set_content(body_text or "")
-
-        attach_storages = sorted({
-            p.split("/")[0]
-            for p in ole.streams
-            if p.upper().startswith("__ATTACH_VERSION1.0_#")
-        })
-        for a_prefix in attach_storages:
-            att_data = _get_msg_prop_bin(ole, a_prefix, "3701")
-            if not att_data:
-                continue
-            att_name = _sanitize_header_value(
-                _get_msg_prop_str(ole, a_prefix, "3707")
-                or _get_msg_prop_str(ole, a_prefix, "3704")
-                or "attachment.bin"
-            ) or "attachment.bin"
-            att_mime = _sanitize_header_value(_get_msg_prop_str(ole, a_prefix, "370E"))
-            if not att_mime or "/" not in att_mime:
-                guessed, _ = mimetypes.guess_type(att_name)
-                att_mime = guessed or "application/octet-stream"
-            maintype, subtype = (_sanitize_header_value(p) for p in att_mime.split("/", 1))
-            if not maintype or not subtype:
-                maintype, subtype = "application", "octet-stream"
-            att_cid = _sanitize_header_value(_get_msg_prop_str(ole, a_prefix, "3712")).strip("<>")
-            if att_cid:
-                msg.add_attachment(
-                    att_data,
-                    maintype=maintype,
-                    subtype=subtype,
-                    filename=att_name,
-                    cid=f"<{att_cid}>",
-                    disposition="inline",
-                )
-            else:
-                msg.add_attachment(
-                    att_data,
-                    maintype=maintype,
-                    subtype=subtype,
-                    filename=att_name,
-                )
-
+        msg, flags = _build_msg_from_ole(ole, "")
         return msg.as_bytes(policy=policy.SMTP), flags
     except Exception:
         if strict:
             raise
         return b"", default_flags()
+
+
+_MSG_MAX_EMBED_DEPTH = 8
+
+
+def _build_msg_from_ole(ole: _Ole2Reader, prefix: str, depth: int = 0) -> Tuple[EmailMessage, Dict[str, bool]]:
+    """
+    Build an EmailMessage from the MS-OXMSG message object stored at `prefix`
+    ("" for the top-level message, or an embedded message's __substg1.0_3701000D storage).
+    """
+    fixed_props = _parse_msg_fixed_props(ole, prefix)
+
+    msg_flags = fixed_props.get(0x0E070003, 0x01) & 0xFFFFFFFF
+    flag_status = fixed_props.get(0x10900003, 0) & 0xFFFFFFFF
+    last_verb = fixed_props.get(0x10810003, 0) & 0xFFFFFFFF
+
+    flags = default_flags(
+        is_read=bool(msg_flags & 0x01),
+        is_replied=(last_verb in (102, 103)),
+        is_flagged=(flag_status == 2),
+        is_forwarded=(last_verb == 104),
+        is_deleted=False,
+    )
+
+    transport_headers = _get_msg_prop_str(ole, prefix, "007D")
+    subject = _get_msg_prop_str(ole, prefix, "0037")
+    body_text = _get_msg_prop_str(ole, prefix, "1000")
+    body_html = _get_msg_prop_str(ole, prefix, "1013")
+    if not body_html:
+        html_bin = _get_msg_prop_bin(ole, prefix, "1013")
+        if html_bin:
+            try:
+                body_html = html_bin.decode("utf-8")
+            except UnicodeDecodeError:
+                body_html = html_bin.decode("cp1252", errors="replace")
+
+    sender_name = _get_msg_prop_str(ole, prefix, "0C1A") or _get_msg_prop_str(ole, prefix, "0042")
+    sender_email = (
+        _get_msg_prop_str(ole, prefix, "5D01")
+        or _get_msg_prop_str(ole, prefix, "0C1F")
+        or _get_msg_prop_str(ole, prefix, "5D02")
+        or _get_msg_prop_str(ole, prefix, "0065")
+    )
+    msg_id = _get_msg_prop_str(ole, prefix, "1035")
+
+    recip_storages = _msg_child_storages(ole, prefix, "__recip_version1.0_#")
+    to_list: List[str] = []
+    cc_list: List[str] = []
+    bcc_list: List[str] = []
+    for r_prefix in recip_storages:
+        r_props = _parse_msg_fixed_props(ole, r_prefix)
+        r_type = r_props.get(0x0C150003, 1) & 0xFFFFFFFF
+        r_name = _get_msg_prop_str(ole, r_prefix, "3001")
+        r_email = _get_msg_prop_str(ole, r_prefix, "39FE") or _get_msg_prop_str(ole, r_prefix, "3003")
+        formatted = email.utils.formataddr((r_name, r_email)) if r_email else r_name
+        if not formatted:
+            continue
+        if r_type == 2:
+            cc_list.append(formatted)
+        elif r_type == 3:
+            bcc_list.append(formatted)
+        else:
+            to_list.append(formatted)
+
+    if not to_list:
+        disp_to = _get_msg_prop_str(ole, prefix, "0E04")
+        if disp_to:
+            to_list = [disp_to]
+    if not cc_list:
+        disp_cc = _get_msg_prop_str(ole, prefix, "0E03")
+        if disp_cc:
+            cc_list = [disp_cc]
+    if not bcc_list:
+        disp_bcc = _get_msg_prop_str(ole, prefix, "0E02")
+        if disp_bcc:
+            bcc_list = [disp_bcc]
+
+    date_str = ""
+    ft = fixed_props.get(0x0E060040) or fixed_props.get(0x00390040)
+    if ft and ft > 0:
+        try:
+            dt = datetime(1601, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=ft // 10)
+            if 1970 <= dt.year <= 2100:
+                date_str = email.utils.format_datetime(dt)
+        except Exception:
+            pass
+
+    if not date_str and transport_headers:
+        m_date = re.search(r"(?im)^Date\s*:\s*([^\r\n]+)", transport_headers)
+        if m_date:
+            date_str = m_date.group(1).strip()
+
+    msg = EmailMessage()
+    clean_subject = _sanitize_header_value(subject)
+    if clean_subject:
+        msg["Subject"] = clean_subject
+    clean_sender_name = _sanitize_header_value(sender_name)
+    clean_sender_email = _sanitize_header_value(sender_email)
+    if clean_sender_email or clean_sender_name:
+        from_val = (
+            email.utils.formataddr((clean_sender_name, clean_sender_email))
+            if "@" in clean_sender_email
+            else (clean_sender_name or clean_sender_email)
+        )
+        from_val = _sanitize_header_value(from_val)
+        if from_val:
+            msg["From"] = from_val
+    elif transport_headers:
+        m_from = re.search(r"(?im)^From\s*:\s*([^\r\n]+)", transport_headers)
+        if m_from:
+            from_val = _sanitize_header_value(m_from.group(1))
+            if from_val:
+                msg["From"] = from_val
+
+    if to_list:
+        to_val = _sanitize_header_value(", ".join(_sanitize_header_value(a) for a in to_list if _sanitize_header_value(a)))
+        if to_val:
+            msg["To"] = to_val
+    if cc_list:
+        cc_val = _sanitize_header_value(", ".join(_sanitize_header_value(a) for a in cc_list if _sanitize_header_value(a)))
+        if cc_val:
+            msg["Cc"] = cc_val
+    if bcc_list:
+        bcc_val = _sanitize_header_value(", ".join(_sanitize_header_value(a) for a in bcc_list if _sanitize_header_value(a)))
+        if bcc_val:
+            msg["Bcc"] = bcc_val
+    clean_date = _sanitize_header_value(date_str)
+    if clean_date:
+        msg["Date"] = clean_date
+    clean_msg_id = _sanitize_header_value(msg_id)
+    if clean_msg_id:
+        msg["Message-ID"] = clean_msg_id
+    # Threading and reply routing: PR_IN_REPLY_TO_ID / PR_INTERNET_REFERENCES, falling
+    # back to the original transport headers (which also carry Reply-To).
+    for hdr_name, prop_hex in (("In-Reply-To", "1042"), ("References", "1039"), ("Reply-To", None)):
+        val = _get_msg_prop_str(ole, prefix, prop_hex) if prop_hex else ""
+        if not val and transport_headers:
+            m_hdr = re.search(
+                rf"(?im)^{re.escape(hdr_name)}[ \t]*:[ \t]*([^\r\n]*(?:\r?\n[ \t][^\r\n]*)*)",
+                transport_headers,
+            )
+            if m_hdr:
+                val = re.sub(r"\r?\n[ \t]+", " ", m_hdr.group(1))
+        clean_val = _sanitize_header_value(val)
+        if clean_val:
+            try:
+                msg[hdr_name] = clean_val
+            except Exception:
+                pass
+    msg["X-Mozilla-Status"] = flags_to_mozilla_status_hex(flags)
+
+    if body_text and body_html:
+        msg.set_content(body_text)
+        msg.add_alternative(body_html, subtype="html")
+    elif body_html:
+        msg.set_content(body_html, subtype="html")
+    else:
+        msg.set_content(body_text or "")
+
+    attach_storages = _msg_child_storages(ole, prefix, "__attach_version1.0_#")
+    for a_prefix in attach_storages:
+        embedded_prefix = f"{a_prefix}/__substg1.0_3701000D"
+        if depth < _MSG_MAX_EMBED_DEPTH and any(
+            p.upper().startswith(embedded_prefix.upper() + "/") for p in ole.streams
+        ):
+            # Attached e-mail (PR_ATTACH_METHOD = ATTACH_EMBEDDED_MSG): PR_ATTACH_DATA_OBJ
+            # is a nested message storage, not a binary stream. Attach it as message/rfc822.
+            inner_msg, _inner_flags = _build_msg_from_ole(ole, embedded_prefix, depth + 1)
+            del inner_msg["X-Mozilla-Status"]
+            inner_name = _sanitize_header_value(
+                _get_msg_prop_str(ole, a_prefix, "3707")
+                or _get_msg_prop_str(ole, a_prefix, "3704")
+                or _get_msg_prop_str(ole, a_prefix, "3001")
+                or _get_msg_prop_str(ole, embedded_prefix, "0037")
+                or "attached message"
+            ) or "attached message"
+            if not inner_name.lower().endswith(".eml"):
+                inner_name += ".eml"
+            msg.add_attachment(inner_msg, filename=inner_name)
+            continue
+        att_data = _get_msg_prop_bin(ole, a_prefix, "3701")
+        if not att_data:
+            continue
+        att_name = _sanitize_header_value(
+            _get_msg_prop_str(ole, a_prefix, "3707")
+            or _get_msg_prop_str(ole, a_prefix, "3704")
+            or "attachment.bin"
+        ) or "attachment.bin"
+        att_mime = _sanitize_header_value(_get_msg_prop_str(ole, a_prefix, "370E"))
+        if not att_mime or "/" not in att_mime:
+            guessed, _ = mimetypes.guess_type(att_name)
+            att_mime = guessed or "application/octet-stream"
+        maintype, subtype = (_sanitize_header_value(p) for p in att_mime.split("/", 1))
+        if not maintype or not subtype:
+            maintype, subtype = "application", "octet-stream"
+        att_cid = _sanitize_header_value(_get_msg_prop_str(ole, a_prefix, "3712")).strip("<>")
+        if att_cid:
+            msg.add_attachment(
+                att_data,
+                maintype=maintype,
+                subtype=subtype,
+                filename=att_name,
+                cid=f"<{att_cid}>",
+                disposition="inline",
+            )
+        else:
+            msg.add_attachment(
+                att_data,
+                maintype=maintype,
+                subtype=subtype,
+                filename=att_name,
+            )
+
+    return msg, flags
 
 
 # ----------------------- 4. Outlook for Mac .olm Archives -----------------------
