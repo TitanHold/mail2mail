@@ -432,6 +432,39 @@ class TestMailFormats(unittest.TestCase):
         self.assertNotIn("\n", parsed["Subject"])
         self.assertIn("Hello", parsed["Subject"])
 
+    def test_olm_reads_outlook_message_attachment_elements(self):
+        # Outlook for Mac exports list attachments as <messageAttachment> elements
+        # (one per file) inside OPFMessageCopyAttachmentList, pointing at zip members.
+        xml = """<?xml version="1.0" encoding="UTF-8"?>
+        <emails><email>
+          <OPFMessageCopySubject>Report with files</OPFMessageCopySubject>
+          <OPFMessageCopyFromAddresses>
+            <emailAddress OPFContactEmailAddressName="Alice" OPFContactEmailAddressAddress="alice@example.com"/>
+          </OPFMessageCopyFromAddresses>
+          <OPFMessageCopyBody>See attached.</OPFMessageCopyBody>
+          <OPFMessageCopyAttachmentList>
+            <messageAttachment OPFAttachmentContentExtension="pdf" OPFAttachmentContentFileSize="9"
+              OPFAttachmentContentType="application/pdf" OPFAttachmentName="report.pdf"
+              OPFAttachmentURL="Accounts/a/com.microsoft.__Attachments/report.pdf"/>
+            <messageAttachment OPFAttachmentContentID="logo123" OPFAttachmentContentType="image/png"
+              OPFAttachmentName="logo.png" OPFAttachmentURL="Accounts/a/com.microsoft.__Attachments/logo.png"/>
+          </OPFMessageCopyAttachmentList>
+        </email></emails>"""
+        olm_path = os.path.join(self.tmpdir, "real_layout.olm")
+        with zipfile.ZipFile(olm_path, "w") as zf:
+            zf.writestr("Accounts/a/com.microsoft.__Messages/Inbox/message_00000.xml", xml)
+            zf.writestr("Accounts/a/com.microsoft.__Attachments/report.pdf", b"%PDF-1.4\n")
+            zf.writestr("Accounts/a/com.microsoft.__Attachments/logo.png", b"\x89PNG\r\n\x1a\n")
+
+        recs = list(mail_formats.iter_mail_records(olm_path))
+        self.assertEqual(len(recs), 1)
+        parsed = email.message_from_bytes(recs[0].raw_bytes, policy=policy.default)
+        parts = {p.get_filename(): p for p in parsed.walk() if p.get_filename()}
+        self.assertEqual(set(parts), {"report.pdf", "logo.png"})
+        self.assertEqual(parts["report.pdf"].get_payload(decode=True), b"%PDF-1.4\n")
+        self.assertEqual(parts["logo.png"].get_content_type(), "image/png")
+        self.assertEqual(parts["logo.png"]["Content-ID"], "<logo123>")
+
 
 if __name__ == "__main__":
     unittest.main()
