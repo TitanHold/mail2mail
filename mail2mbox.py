@@ -89,13 +89,11 @@ def build_mbox_from_line(msg, fallback_dt: Optional[datetime] = None) -> bytes:
             dt = parsedate_to_datetime(dt)
         except Exception:
             dt = None
-    if dt is None:
-        date_str = safe_get_header(msg, "Date", "").strip()
-        if date_str:
-            try:
-                dt = parsedate_to_datetime(date_str)
-            except Exception:
-                dt = None
+    if dt is None and msg is not None:
+        # Same precedence the converter uses for date filtering and folder layout
+        # (Date, Resent-Date, Received), so a message without a usable Date header
+        # is not stamped 1970 while being filed under its real year.
+        dt = extract_best_datetime(msg)
 
     if dt is None:
         dt = datetime(1970, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
@@ -116,13 +114,16 @@ def build_mbox_from_line(msg, fallback_dt: Optional[datetime] = None) -> bytes:
     return line.encode("ascii", errors="replace")
 
 
-def format_mboxrd_entry(raw_bytes: bytes, msg=None, flags=None) -> bytes:
+def format_mboxrd_entry(raw_bytes: bytes, msg=None, flags=None, envelope_dt=None) -> bytes:
     """
     Format raw RFC 5322 message bytes as a complete `mboxrd` entry:
       1. Inject/normalize X-Mozilla-Status, Status, X-Status headers if `flags` are provided.
       2. Strip any leading `From ` envelope line if present.
       3. Escape any `^>*From ` lines in the message body (`>From `).
       4. Prepend `From <sender> <asctime>\\n` and ensure a trailing blank line (`\\n\\n`).
+
+    `envelope_dt` is the date for the envelope line; when omitted it is derived from
+    the message itself (Date, Resent-Date, then Received headers).
     """
     normalized = normalize_eml_bytes_with_flags(raw_bytes, flags)
 
@@ -153,7 +154,7 @@ def format_mboxrd_entry(raw_bytes: bytes, msg=None, flags=None) -> bytes:
         payload += b"\n"
     payload += b"\n"
 
-    from_line = build_mbox_from_line(msg)
+    from_line = build_mbox_from_line(msg, envelope_dt)
     return from_line + payload
 
 
@@ -613,7 +614,7 @@ def export_to_mbox(
                 )
 
             try:
-                entry_bytes = format_mboxrd_entry(raw_bytes, msg=msg, flags=flags)
+                entry_bytes = format_mboxrd_entry(raw_bytes, msg=msg, flags=flags, envelope_dt=msg_dt)
                 actual_dest = pool.write_entry(dest_mbox, entry_bytes)
                 written += 1
                 total_bytes += len(entry_bytes)

@@ -11,6 +11,8 @@ tests/test_mbox_boundaries.py — mbox message-boundary fidelity:
 from __future__ import annotations
 
 import io
+import os
+import tempfile
 import unittest
 
 import tests  # noqa: F401
@@ -92,6 +94,46 @@ class TestMboxStreamBoundaries(unittest.TestCase):
         self.assertEqual(len(recs), len(bodies))
         for rec, body in zip(recs, bodies):
             self.assertEqual(_body(rec.raw_bytes), body)
+
+
+class TestMboxEnvelopeDate(unittest.TestCase):
+    def test_envelope_uses_received_when_date_missing(self):
+        raw = (
+            b"Received: from mx.example.org by mx.example.net; "
+            b"Tue, 14 Mar 2023 09:30:00 +0000\n"
+            b"From: a@x.com\nSubject: undated\n\nbody\n"
+        )
+        entry = mail2mbox.format_mboxrd_entry(raw)
+        self.assertTrue(
+            entry.startswith(b"From a@x.com Tue Mar 14 09:30:00 2023\n"), entry[:60]
+        )
+
+    def test_envelope_prefers_date_header(self):
+        raw = (
+            b"Received: from mx by mx; Tue, 14 Mar 2023 09:30:00 +0000\n"
+            b"Date: Mon, 01 Jan 2024 10:00:00 +0000\n"
+            b"From: a@x.com\nSubject: dated\n\nbody\n"
+        )
+        entry = mail2mbox.format_mboxrd_entry(raw)
+        self.assertTrue(entry.startswith(b"From a@x.com Mon Jan  1 10:00:00 2024\n"), entry[:60])
+
+    def test_conversion_uses_file_mtime_for_undated_eml(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "src")
+            os.makedirs(src)
+            eml = os.path.join(src, "undated.eml")
+            with open(eml, "wb") as f:
+                f.write(b"From: a@x.com\r\nSubject: undated\r\n\r\nbody\r\n")
+            mtime = 1678786200  # 2023-03-14 09:30:00 UTC
+            os.utime(eml, (mtime, mtime))
+            out = os.path.join(tmp, "out.mbox")
+            with open(os.devnull, "w") as devnull:
+                import contextlib
+                with contextlib.redirect_stdout(devnull), contextlib.redirect_stderr(devnull):
+                    mail2mbox.main([src, "--out", out, "--no-progress", "-q", "--no-eta-history"])
+            with open(out, "rb") as f:
+                first = f.readline()
+            self.assertEqual(first, b"From a@x.com Tue Mar 14 09:30:00 2023\n")
 
 
 if __name__ == "__main__":
