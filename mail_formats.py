@@ -278,6 +278,8 @@ MBOX_FROM_RE = re.compile(
     rb"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) "
     rb"(?: \d|\d\d) \d\d:\d\d:\d\d \d{4}"
 )
+# Time-of-day token required by the loose envelope fallback in is_mbox_from_line().
+MBOX_FROM_TIME_RE = re.compile(rb"(?<![\d:])\d{1,2}:\d\d(?::\d\d)?(?![\d:])")
 HEADER_START_RE = re.compile(
     rb"^(?:From|To|Cc|Bcc|Date|Subject|Message-ID|Received|Return-Path|"
     rb"MIME-Version|Content-Type|Delivered-To|X-[A-Za-z0-9-]+|Status)\s*:",
@@ -2024,8 +2026,17 @@ def is_mbox_from_line(line: bytes) -> bool:
         return False
     if MBOX_FROM_RE.match(line):
         return True
+    # Loose fallback for envelopes with non-asctime layouts (e.g. a timezone before
+    # the year). It must also carry a time of day: without one, ordinary prose in an
+    # unescaped (mboxo) body such as "From 2019 through 2024" would be taken as a
+    # message boundary, silently dropping that line and splitting the message in two.
     parts = line.split()
-    return len(parts) >= 3 and len(parts[-1]) == 4 and parts[-1].isdigit()
+    return (
+        len(parts) >= 3
+        and len(parts[-1]) == 4
+        and parts[-1].isdigit()
+        and MBOX_FROM_TIME_RE.search(line) is not None
+    )
 
 
 def _finalize_stream_message(
@@ -2034,9 +2045,16 @@ def _finalize_stream_message(
     source_name: str,
     ext_flags: Optional[Dict[str, bool]] = None,
     parse_gmail: bool = True,
+    strip_single_separator: bool = False,
 ) -> MailRecord:
-    while lines and lines[-1] in (b"\n", b"\r\n"):
-        lines.pop()
+    if strip_single_separator:
+        # mbox writers (including mail2mbox) append exactly one blank separator
+        # line; any further trailing blank lines belong to the message body.
+        if lines and lines[-1] in (b"\n", b"\r\n"):
+            lines.pop()
+    else:
+        while lines and lines[-1] in (b"\n", b"\r\n"):
+            lines.pop()
     raw = b"".join(lines)
     hdr_flags, has_hdr = extract_flags_from_headers(raw)
     if ext_flags is not None and not has_hdr:
@@ -2102,7 +2120,7 @@ def iter_mbox_stream(
                 if is_mbox_from_line(line):
                     if msg_lines:
                         idx += 1
-                        rec = _finalize_stream_message(msg_lines, folder_parts, f"{source_prefix}_{idx:06d}.eml", parse_gmail=parse_gmail)
+                        rec = _finalize_stream_message(msg_lines, folder_parts, f"{source_prefix}_{idx:06d}.eml", parse_gmail=parse_gmail, strip_single_separator=True)
                         if include_deleted or not rec.is_deleted:
                             yield rec
                     in_headers = True
@@ -2115,7 +2133,7 @@ def iter_mbox_stream(
                 if is_mbox_from_line(line):
                     if msg_lines:
                         idx += 1
-                        rec = _finalize_stream_message(msg_lines, folder_parts, f"{source_prefix}_{idx:06d}.eml", parse_gmail=parse_gmail)
+                        rec = _finalize_stream_message(msg_lines, folder_parts, f"{source_prefix}_{idx:06d}.eml", parse_gmail=parse_gmail, strip_single_separator=True)
                         if include_deleted or not rec.is_deleted:
                             yield rec
                     in_headers = True
@@ -2128,7 +2146,7 @@ def iter_mbox_stream(
 
     if in_msg and msg_lines:
         idx += 1
-        rec = _finalize_stream_message(msg_lines, folder_parts, f"{source_prefix}_{idx:06d}.eml", parse_gmail=parse_gmail)
+        rec = _finalize_stream_message(msg_lines, folder_parts, f"{source_prefix}_{idx:06d}.eml", parse_gmail=parse_gmail, strip_single_separator=True)
         if include_deleted or not rec.is_deleted:
             yield rec
 
