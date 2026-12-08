@@ -25,13 +25,16 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import base64
 import email.message
 import email.utils
 import json
+import mimetypes
 import os
 import re
 import ssl
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -39,7 +42,16 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 import mail_formats
+from jmap_logger import JmapOperationLogger, format_eta
+from mail_csv_export import (
+    CsvExportError,
+    VALID_LOG_LEVELS,
+    default_csv_output_path,
+    export_jmap_log_to_csv,
+    format_csv_export_summary,
+)
 from mail_formats import MailRecord, default_flags
+from mail_progress import CliProgressTracker, ThroughputHistoryStore, format_duration
 
 
 # Default Fastmail session URL
@@ -177,10 +189,14 @@ class JmapSession:
         session_url: str,
         token: str = "",
         insecure: bool = False,
+        logger: Optional[JmapOperationLogger] = None,
     ) -> None:
         self.session_url = session_url
         self.token = token or os.environ.get("MAIL2MAIL_JMAP_TOKEN", "")
         self.insecure = insecure
+        self.logger: Optional[JmapOperationLogger] = logger
+        if self.logger and self.token:
+            self.logger.register_secret(self.token)
         self.api_url: str = ""
         self.download_url: str = ""
         self.upload_url: str = ""
@@ -208,49 +224,67 @@ class JmapSession:
         ctx.verify_mode = ssl.CERT_REQUIRED
         return ctx
 
+    def _validated_bearer_token(self) -> str:
+        """Validate the active JMAP Bearer token before attaching an Authorization header."""
+        token = self.token or ""
+        if not token or not token.strip():
+            raise JmapError(
+                "Missing JMAP Bearer token: provide --token or set the MAIL2MAIL_JMAP_TOKEN environment variable."
+            )
+        if _contains_control_chars(token) or any(ch.isspace() for ch in token):
+            raise JmapError(
+                "Invalid JMAP Bearer token: must not contain whitespace, control characters, or CR/LF."
+            )
+        if self.logger:
+            self.logger.register_secret(token)
+        return token
+
     def request(
         self,
         method: str,
         url: str,
         json_data: Optional[Dict[str, Any]] = None,
+        jmap_methods: Optional[List[str]] = None,
     ) -> Tuple[int, Dict[str, Any]]:
         """Perform an HTTP request with JMAP Bearer Token authentication."""
-        if _contains_control_chars(method) or not method.strip():
-            raise JmapError("Invalid HTTP method: must not contain control characters or CR/LF.")
-        if _contains_control_chars(url) or any(ch.isspace() for ch in url):
-            raise JmapError("Invalid JMAP URL: must not contain control characters, CR/LF, or whitespace.")
-        if _contains_control_chars(self.token):
-            raise JmapError("Invalid JMAP Bearer token: must not contain control characters or CR/LF.")
+        t0 = time.perf_counter()
+        req_bytes = 0
+        try:
+            if _contains_control_chars(method) or not method.strip():
+                raise JmapError("Invalid HTTP method: must not contain control characters or CR/LF.")
+            if _contains_control_chars(url) or any(ch.isspace() for ch in url):
+                raise JmapError("Invalid JMAP URL: must not contain control characters, CR/LF, or whitespace.")
+            bearer_token = self._validated_bearer_token()
 
-        parsed = urllib.parse.urlparse(url)
-        scheme = parsed.scheme.lower()
-        if scheme not in ("https", "http") or not parsed.netloc or not parsed.hostname:
-            raise JmapError(f"Unsupported or invalid JMAP URL scheme: {url}")
+            parsed = urllib.parse.urlparse(url)
+            scheme = parsed.scheme.lower()
+            if scheme not in ("https", "http") or not parsed.netloc or not parsed.hostname:
+                raise JmapError(f"Unsupported or invalid JMAP URL scheme: {url}")
 
-        if scheme == "http" and not _is_loopback_host(parsed.hostname):
-            raise JmapError(
-                f"Refusing to send JMAP Bearer token over plaintext http:// to non-loopback host "
-                f"'{parsed.hostname}'; use https://."
+            if scheme == "http" and not _is_loopback_host(parsed.hostname):
+                raise JmapError(
+                    f"Refusing to send JMAP Bearer token over plaintext http:// to non-loopback host "
+                    f"'{parsed.hostname}'; use https://."
+                )
+
+            headers = {
+                "Authorization": f"Bearer {bearer_token}",
+                "User-Agent": "mail2mail/2.3.0 (Python RFC8620/8621 JMAP Client)",
+                "Accept": "application/json",
+            }
+            body_bytes = None
+            if json_data is not None:
+                headers["Content-Type"] = "application/json"
+                body_bytes = json.dumps(json_data).encode("utf-8")
+                req_bytes = len(body_bytes)
+
+            req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method)
+            ctx = self._create_ssl_context(parsed.hostname)
+            opener = urllib.request.build_opener(
+                _NoRedirectHandler(),
+                urllib.request.HTTPSHandler(context=ctx),
             )
 
-        headers = {
-            "Authorization": f"Bearer {self.token}",
-            "User-Agent": "mail2mail/2.3.0 (Python RFC8620/8621 JMAP Client)",
-            "Accept": "application/json",
-        }
-        body_bytes = None
-        if json_data is not None:
-            headers["Content-Type"] = "application/json"
-            body_bytes = json.dumps(json_data).encode("utf-8")
-
-        req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method)
-        ctx = self._create_ssl_context(parsed.hostname)
-        opener = urllib.request.build_opener(
-            _NoRedirectHandler(),
-            urllib.request.HTTPSHandler(context=ctx),
-        )
-
-        try:
             with opener.open(req, timeout=30) as resp:
                 status = resp.status
                 raw_bytes = resp.read(MAX_JMAP_RESPONSE_BYTES + 1)
@@ -259,38 +293,111 @@ class JmapSession:
                         f"JMAP HTTP response exceeded maximum allowed size ({MAX_JMAP_RESPONSE_BYTES} bytes)."
                     )
                 raw = raw_bytes.decode("utf-8")
-                return status, json.loads(raw) if raw.strip() else {}
-        except JmapError:
+                parsed_json = json.loads(raw) if raw.strip() else {}
+                if self.logger:
+                    self.logger.log_api_call(
+                        http_method=method,
+                        url=url,
+                        duration_ms=(time.perf_counter() - t0) * 1000.0,
+                        ok=(200 <= status < 300),
+                        http_status=status,
+                        jmap_methods=jmap_methods,
+                        request_bytes=req_bytes,
+                        response_bytes=len(raw_bytes),
+                    )
+                return status, parsed_json
+        except JmapError as e:
+            if self.logger:
+                self.logger.log_api_call(
+                    http_method=method,
+                    url=url,
+                    duration_ms=(time.perf_counter() - t0) * 1000.0,
+                    ok=False,
+                    jmap_methods=jmap_methods,
+                    request_bytes=req_bytes,
+                    error=str(e),
+                )
             raise
         except urllib.error.HTTPError as e:
             raw_err = e.read(65536).decode("utf-8", errors="replace")
-            raise JmapError(f"HTTP {e.code} ({e.reason}): {raw_err}") from e
+            safe_err = raw_err.replace(self.token, "<REDACTED>") if self.token else raw_err
+            if e.code in (401, 403):
+                err_msg = (
+                    f"JMAP Bearer token authentication failed (HTTP {e.code} {e.reason}): "
+                    f"verify your token is valid and authorized. {safe_err}".strip()
+                )
+            else:
+                err_msg = f"HTTP {e.code} ({e.reason}): {safe_err}"
+            if self.logger:
+                self.logger.log_api_call(
+                    http_method=method,
+                    url=url,
+                    duration_ms=(time.perf_counter() - t0) * 1000.0,
+                    ok=False,
+                    http_status=e.code,
+                    jmap_methods=jmap_methods,
+                    request_bytes=req_bytes,
+                    response_bytes=len(raw_err.encode("utf-8", errors="replace")),
+                    error=err_msg,
+                )
+            raise JmapError(err_msg) from e
         except Exception as e:
+            if self.logger:
+                self.logger.log_api_call(
+                    http_method=method,
+                    url=url,
+                    duration_ms=(time.perf_counter() - t0) * 1000.0,
+                    ok=False,
+                    jmap_methods=jmap_methods,
+                    request_bytes=req_bytes,
+                    error=f"Network error communicating with JMAP server: {e}",
+                )
             raise JmapError(f"Network error communicating with JMAP server: {e}") from e
 
     def connect(self) -> None:
         """Fetch and parse the RFC 8620 Session object."""
-        status, data = self.request("GET", self.session_url)
-        if status != 200:
-            raise JmapError(f"Session discovery failed with HTTP {status}: {data}")
+        t0 = time.perf_counter()
+        try:
+            status, data = self.request("GET", self.session_url, jmap_methods=["session_discovery"])
+            if status != 200:
+                raise JmapError(f"Session discovery failed with HTTP {status}: {data}")
 
-        discovered_api_url = data.get("apiUrl", "")
-        _validate_session_api_url(self.session_url, discovered_api_url)
+            discovered_api_url = data.get("apiUrl", "")
+            _validate_session_api_url(self.session_url, discovered_api_url)
 
-        self.raw_session = data
-        self.api_url = discovered_api_url
-        self.download_url = data.get("downloadUrl", "")
-        self.upload_url = data.get("uploadUrl", "")
-        self.capabilities = data.get("capabilities", {})
-        self.accounts = data.get("accounts", {})
+            self.raw_session = data
+            self.api_url = discovered_api_url
+            self.download_url = data.get("downloadUrl", "")
+            self.upload_url = data.get("uploadUrl", "")
+            self.capabilities = data.get("capabilities", {})
+            self.accounts = data.get("accounts", {})
 
-        primary_accounts = data.get("primaryAccounts", {})
-        self.primary_account_id = primary_accounts.get("urn:ietf:params:jmap:mail") or ""
-        if not self.primary_account_id and self.accounts:
-            self.primary_account_id = next(iter(self.accounts.keys()))
+            primary_accounts = data.get("primaryAccounts", {})
+            self.primary_account_id = primary_accounts.get("urn:ietf:params:jmap:mail") or ""
+            if not self.primary_account_id and self.accounts:
+                self.primary_account_id = next(iter(self.accounts.keys()))
 
-        if not self.primary_account_id:
-            raise JmapError("No mail-capable JMAP account found in session response.")
+            if not self.primary_account_id:
+                raise JmapError("No mail-capable JMAP account found in session response.")
+
+            if self.logger:
+                self.logger.log_session_discovery(
+                    session_url=self.session_url,
+                    duration_ms=(time.perf_counter() - t0) * 1000.0,
+                    ok=True,
+                    http_status=status,
+                    account_id=self.primary_account_id,
+                    capabilities_count=len(self.capabilities),
+                )
+        except Exception as exc:
+            if self.logger:
+                self.logger.log_session_discovery(
+                    session_url=self.session_url,
+                    duration_ms=(time.perf_counter() - t0) * 1000.0,
+                    ok=False,
+                    error=str(exc),
+                )
+            raise
 
 
 class JmapClient:
@@ -301,12 +408,14 @@ class JmapClient:
         session_url: str = FASTMAIL_SESSION_URL,
         token: str = "",
         insecure: bool = False,
+        logger: Optional[JmapOperationLogger] = None,
     ) -> None:
-        self.session = JmapSession(session_url, token, insecure=insecure)
+        self.logger: Optional[JmapOperationLogger] = logger
+        self.session = JmapSession(session_url, token, insecure=insecure, logger=logger)
 
     @classmethod
-    def fastmail(cls, token: str) -> JmapClient:
-        return cls(FASTMAIL_SESSION_URL, token)
+    def fastmail(cls, token: str, logger: Optional[JmapOperationLogger] = None) -> JmapClient:
+        return cls(FASTMAIL_SESSION_URL, token, logger=logger)
 
     def connect(self) -> None:
         self.session.connect()
@@ -324,8 +433,30 @@ class JmapClient:
             ],
             "methodCalls": method_calls,
         }
-        _, resp = self.session.request("POST", self.session.api_url, json_data=payload)
-        return resp.get("methodResponses", [])
+        method_names = [
+            str(mc[0]) for mc in method_calls if isinstance(mc, (list, tuple)) and len(mc) >= 1
+        ]
+        _, resp = self.session.request(
+            "POST",
+            self.session.api_url,
+            json_data=payload,
+            jmap_methods=method_names,
+        )
+        responses = resp.get("methodResponses", [])
+        if self.logger:
+            for entry in responses:
+                if isinstance(entry, list) and len(entry) >= 2 and entry[0] == "error":
+                    err_args = entry[1] if isinstance(entry[1], dict) else {"raw": entry[1]}
+                    call_tag = entry[2] if len(entry) >= 3 else None
+                    self.logger.log_reconciliation_error(
+                        code="METHOD_ERROR_RESPONSE",
+                        message=(
+                            f"JMAP server returned method error ({err_args.get('type', 'unknown')}): "
+                            f"{err_args.get('description', '')}"
+                        ).strip(),
+                        details={"methods": method_names, "call_id": call_tag, "error": err_args},
+                    )
+        return responses
 
     def list_mailboxes(self, account_id: Optional[str] = None) -> List[Dict[str, Any]]:
         """Retrieve all mailboxes via Mailbox/get."""
@@ -386,7 +517,7 @@ class JmapClient:
                         "subject", "from", "to", "cc", "bcc", "replyTo",
                         "textBody", "htmlBody", "bodyValues", "attachments",
                     ],
-                    "bodyProperties": ["partId", "blobId", "size", "type"],
+                    "bodyProperties": ["partId", "blobId", "size", "name", "type", "cid", "disposition"],
                     "fetchTextBodyValues": True,
                     "fetchHTMLBodyValues": True,
                 },
@@ -395,14 +526,176 @@ class JmapClient:
         ])
         for name, args, _ in responses:
             if name == "Email/get":
-                return args.get("list", [])
+                items = args.get("list", [])
+                not_found = args.get("notFound") or []
+                if self.logger:
+                    returned_ids = {str(it.get("id", "")) for it in items if isinstance(it, dict)}
+                    missing_ids = [eid for eid in email_ids if str(eid) not in returned_ids]
+                    all_missing = sorted(set(str(x) for x in not_found) | set(str(x) for x in missing_ids))
+                    if all_missing:
+                        self.logger.log_reconciliation_error(
+                            code="EMAIL_QUERY_GET_MISMATCH",
+                            message=(
+                                f"Email/get returned {len(items)} of {len(email_ids)} requested IDs; "
+                                f"{len(all_missing)} ID(s) missing or notFound."
+                            ),
+                            expected=len(email_ids),
+                            actual=len(items),
+                            details={"missing_ids": all_missing[:50], "not_found": list(not_found)[:50]},
+                        )
+                return items
+        if self.logger and email_ids:
+            self.logger.log_reconciliation_error(
+                code="EMAIL_QUERY_GET_MISMATCH",
+                message=f"Email/get response absent for {len(email_ids)} requested email ID(s).",
+                expected=len(email_ids),
+                actual=0,
+                details={"missing_ids": list(email_ids[:50])},
+            )
         return []
+
+    def download_blob(
+        self,
+        blob_id: str,
+        name: str = "attachment.bin",
+        content_type: str = "application/octet-stream",
+        account_id: Optional[str] = None,
+        email_id: Optional[str] = None,
+    ) -> Optional[bytes]:
+        """Download a binary attachment blob via RFC 8620 downloadUrl with size and origin safety checks."""
+        template = self.session.download_url
+        if not template or not blob_id:
+            return None
+        acc_id = account_id or self.account_id
+        url = (
+            template.replace("{accountId}", urllib.parse.quote(str(acc_id), safe=""))
+            .replace("{blobId}", urllib.parse.quote(str(blob_id), safe=""))
+            .replace("{name}", urllib.parse.quote(str(name or "attachment.bin"), safe=""))
+            .replace("{type}", urllib.parse.quote(str(content_type or "application/octet-stream"), safe=""))
+        )
+        _validate_session_api_url(self.session.session_url, url)
+        bearer_token = self.session._validated_bearer_token()
+        parsed = urllib.parse.urlparse(url)
+        headers = {
+            "Authorization": f"Bearer {bearer_token}",
+            "User-Agent": "mail2mail/2.3.0 (RFC8620-JMAP-Client)",
+        }
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        ctx = self.session._create_ssl_context(parsed.hostname)
+        opener = urllib.request.build_opener(
+            _NoRedirectHandler(),
+            urllib.request.HTTPSHandler(context=ctx),
+        )
+        t0 = time.perf_counter()
+        try:
+            with opener.open(req, timeout=30) as resp:
+                if resp.status != 200:
+                    dur_ms = (time.perf_counter() - t0) * 1000.0
+                    if self.logger:
+                        self.logger.log_blob_download(
+                            blob_id=blob_id,
+                            duration_ms=dur_ms,
+                            ok=False,
+                            filename=name,
+                            email_id=email_id,
+                            http_status=resp.status,
+                            error=f"HTTP {resp.status}",
+                        )
+                        self.logger.log_reconciliation_error(
+                            code="ATTACHMENT_BLOB_MISSING",
+                            message=f"Attachment blob '{blob_id}' ({name}) returned HTTP {resp.status}.",
+                            email_id=email_id,
+                            details={"blob_id": blob_id, "filename": name, "http_status": resp.status},
+                        )
+                    return None
+                raw = resp.read(MAX_JMAP_RESPONSE_BYTES + 1)
+                if len(raw) > MAX_JMAP_RESPONSE_BYTES:
+                    raise JmapError(
+                        f"JMAP attachment blob '{blob_id}' exceeded maximum allowed size ({MAX_JMAP_RESPONSE_BYTES} bytes)."
+                    )
+                if self.logger:
+                    self.logger.log_blob_download(
+                        blob_id=blob_id,
+                        duration_ms=(time.perf_counter() - t0) * 1000.0,
+                        ok=True,
+                        filename=name,
+                        email_id=email_id,
+                        size_bytes=len(raw),
+                        http_status=resp.status,
+                    )
+                return raw
+        except urllib.error.HTTPError as exc:
+            dur_ms = (time.perf_counter() - t0) * 1000.0
+            if exc.code in (401, 403):
+                auth_msg = (
+                    f"JMAP Bearer token authentication failed while downloading blob '{blob_id}' "
+                    f"(HTTP {exc.code} {exc.reason})."
+                )
+                if self.logger:
+                    self.logger.log_blob_download(
+                        blob_id=blob_id,
+                        duration_ms=dur_ms,
+                        ok=False,
+                        filename=name,
+                        email_id=email_id,
+                        http_status=exc.code,
+                        error=auth_msg,
+                    )
+                raise JmapError(auth_msg) from exc
+            if self.logger:
+                self.logger.log_blob_download(
+                    blob_id=blob_id,
+                    duration_ms=dur_ms,
+                    ok=False,
+                    filename=name,
+                    email_id=email_id,
+                    http_status=exc.code,
+                    error=f"HTTP {exc.code} ({exc.reason})",
+                )
+                self.logger.log_reconciliation_error(
+                    code="ATTACHMENT_BLOB_MISSING",
+                    message=f"Attachment blob '{blob_id}' ({name}) returned HTTP {exc.code}.",
+                    email_id=email_id,
+                    details={"blob_id": blob_id, "filename": name, "http_status": exc.code},
+                )
+            return None
+        except JmapError as exc:
+            if self.logger:
+                self.logger.log_blob_download(
+                    blob_id=blob_id,
+                    duration_ms=(time.perf_counter() - t0) * 1000.0,
+                    ok=False,
+                    filename=name,
+                    email_id=email_id,
+                    error=str(exc),
+                )
+            raise
+        except Exception as exc:
+            if self.logger:
+                self.logger.log_blob_download(
+                    blob_id=blob_id,
+                    duration_ms=(time.perf_counter() - t0) * 1000.0,
+                    ok=False,
+                    filename=name,
+                    email_id=email_id,
+                    error=str(exc),
+                )
+                self.logger.log_reconciliation_error(
+                    code="ATTACHMENT_BLOB_MISSING",
+                    message=f"Failed to download attachment blob '{blob_id}' ({name}): {exc}",
+                    email_id=email_id,
+                    details={"blob_id": blob_id, "filename": name, "error": str(exc)},
+                )
+            return None
 
     def iter_all_items(
         self,
         folder_filter: Optional[List[str]] = None,
         checkpoint: Optional[Dict[str, Any]] = None,
         max_per_folder: Optional[int] = None,
+        show_progress: bool = True,
+        eta_history_path: Optional[str] = None,
+        use_eta_history: bool = True,
     ) -> Iterator[Tuple[Dict[str, Any], Dict[str, str]]]:
         """Stream raw JMAP email dictionaries along with mailbox mapping."""
         mailboxes = self.list_mailboxes()
@@ -414,31 +707,103 @@ class JmapClient:
         if checkpoint and "migrated_message_ids" in checkpoint:
             migrated_ids = set(checkpoint["migrated_message_ids"])
 
+        selected_mailboxes: List[Dict[str, Any]] = []
         for mb in mailboxes:
             mb_name = mb.get("name", "Inbox")
-            mb_id = mb.get("id", "")
+            if folder_filter and not any(f.lower() == mb_name.lower() for f in folder_filter):
+                continue
+            selected_mailboxes.append(mb)
 
-            if folder_filter:
-                if not any(f.lower() == mb_name.lower() for f in folder_filter):
-                    continue
+        expected_total = 0
+        has_expected_total = False
+        for mb in selected_mailboxes:
+            raw_t = mb.get("totalEmails")
+            if isinstance(raw_t, int) and not isinstance(raw_t, bool) and raw_t >= 0:
+                capped = min(raw_t, max_per_folder) if max_per_folder else raw_t
+                expected_total += capped
+                has_expected_total = True
+        if self.logger and has_expected_total:
+            self.logger.set_total_expected_messages(expected_total)
 
-            position = 0
-            page_size = 200
-            folder_count = 0
+        history_store = ThroughputHistoryStore.default(
+            override_path=eta_history_path,
+            enabled=use_eta_history,
+        )
+        progress = CliProgressTracker(
+            label="mail2jmap",
+            unit="msg",
+            total=(expected_total if has_expected_total else None),
+            enabled=show_progress,
+            update_every=1,
+            operation_key="jmap",
+            history_store=history_store,
+        )
+        if show_progress:
+            progress.render_initial_estimate(detail="syncing mailboxes...")
+        total_fetched = 0
+        folders_done = 0
 
-            while True:
-                remaining = (max_per_folder - folder_count) if max_per_folder else page_size
-                if remaining <= 0:
-                    break
-                curr_limit = min(page_size, remaining)
+        try:
+            for mb in selected_mailboxes:
+                mb_name = mb.get("name", "Inbox")
+                mb_id = mb.get("id", "")
+                raw_total = mb.get("totalEmails")
+                server_total: Optional[int] = raw_total if isinstance(raw_total, int) and not isinstance(raw_total, bool) else None
 
-                ids = self.query_emails(mb_id, limit=curr_limit, position=position)
-                if not ids:
-                    break
+                t_folder = time.perf_counter()
+                if self.logger:
+                    self.logger.log_folder_start(
+                        mailbox_id=mb_id,
+                        mailbox_name=mb_name,
+                        server_total_emails=server_total,
+                    )
 
-                fetch_ids = [i for i in ids if i not in migrated_ids]
-                if fetch_ids:
-                    items = self.get_emails(fetch_ids)
+                position = 0
+                page_size = 200
+                folder_count = 0
+                folder_queried = 0
+                folder_skipped_ckpt = 0
+
+                while True:
+                    remaining = (max_per_folder - folder_count) if max_per_folder else page_size
+                    if remaining <= 0:
+                        break
+                    curr_limit = min(page_size, remaining)
+
+                    t_page = time.perf_counter()
+                    ids = self.query_emails(mb_id, limit=curr_limit, position=position)
+                    if not ids:
+                        break
+
+                    folder_queried += len(ids)
+                    fetch_ids = [i for i in ids if i not in migrated_ids]
+                    page_skipped = len(ids) - len(fetch_ids)
+                    folder_skipped_ckpt += page_skipped
+
+                    items: List[Dict[str, Any]] = []
+                    if fetch_ids:
+                        items = self.get_emails(fetch_ids)
+
+                    page_dur_ms = (time.perf_counter() - t_page) * 1000.0
+                    total_fetched += len(items)
+                    if self.logger:
+                        self.logger.log_sync_progress(
+                            mailbox_id=mb_id,
+                            mailbox_name=mb_name,
+                            position=position + len(ids),
+                            page_queried=len(ids),
+                            page_fetched=len(items),
+                            page_skipped_checkpoint=page_skipped,
+                            folder_fetched_total=folder_count + len(items),
+                            server_total_emails=server_total,
+                            duration_ms=page_dur_ms,
+                        )
+                    folder_total_disp = f"/{server_total}" if server_total is not None else ""
+                    progress.update(
+                        delta=len(ids),
+                        detail=f"[{mb_name}] {position + len(ids)}{folder_total_disp} | fetched: {total_fetched:,}",
+                    )
+
                     for item in items:
                         migrated_ids.add(item.get("id", ""))
                         if checkpoint is not None:
@@ -447,24 +812,65 @@ class JmapClient:
                         folder_count += 1
                         yield item, mailbox_map
 
-                position += len(ids)
-                if len(ids) < curr_limit:
-                    break
+                    position += len(ids)
+                    if len(ids) < curr_limit:
+                        break
+
+                folders_done += 1
+                if self.logger:
+                    folder_dur_ms = (time.perf_counter() - t_folder) * 1000.0
+                    self.logger.log_folder_complete(
+                        mailbox_id=mb_id,
+                        mailbox_name=mb_name,
+                        queried_total=folder_queried,
+                        fetched_total=folder_count,
+                        skipped_checkpoint_total=folder_skipped_ckpt,
+                        server_total_emails=server_total,
+                        duration_ms=folder_dur_ms,
+                    )
+                    if max_per_folder is None and server_total is not None and folder_queried != server_total:
+                        self.logger.log_reconciliation_error(
+                            code="FOLDER_COUNT_MISMATCH",
+                            message=(
+                                f"Mailbox '{mb_name}' reported totalEmails={server_total}, "
+                                f"but Email/query yielded {folder_queried} message ID(s)."
+                            ),
+                            mailbox_id=mb_id,
+                            mailbox_name=mb_name,
+                            expected=server_total,
+                            actual=folder_queried,
+                        )
+        finally:
+            progress.finish(
+                status="Done",
+                detail=f"fetched: {total_fetched:,} folders: {folders_done}/{len(selected_mailboxes)}",
+            )
 
     def iter_all_records(
         self,
         folder_filter: Optional[List[str]] = None,
         checkpoint: Optional[Dict[str, Any]] = None,
         max_per_folder: Optional[int] = None,
+        show_progress: bool = True,
+        eta_history_path: Optional[str] = None,
+        use_eta_history: bool = True,
     ) -> Iterator[MailRecord]:
         """Stream MailRecord instances across all mailboxes."""
-        for item, mb_map in self.iter_all_items(folder_filter, checkpoint, max_per_folder):
+        for item, mb_map in self.iter_all_items(
+            folder_filter,
+            checkpoint,
+            max_per_folder,
+            show_progress=show_progress,
+            eta_history_path=eta_history_path,
+            use_eta_history=use_eta_history,
+        ):
             yield jmap_item_to_mail_record(item, mb_map)
 
 
 def jmap_item_to_email_message(
     item: Dict[str, Any],
     mailbox_map: Optional[Dict[str, str]] = None,
+    blob_fetcher: Optional[Callable[[str, str, str], Optional[bytes]]] = None,
 ) -> email.message.EmailMessage:
     """Convert an RFC 8621 JMAP Email dictionary into a Python EmailMessage."""
     msg = email.message.EmailMessage()
@@ -552,12 +958,60 @@ def jmap_item_to_email_message(
     else:
         msg.set_content(text_content or "")
 
+    # Attachments (from inline base64 'content' or live blob_fetcher)
+    for idx_att, att in enumerate(item.get("attachments") or [], 1):
+        if not isinstance(att, dict):
+            continue
+        att_name = _sanitize_header_value(att.get("name") or f"attachment_{idx_att}.bin") or f"attachment_{idx_att}.bin"
+        att_type = _sanitize_header_value(att.get("type") or "")
+        if "/" not in att_type:
+            guessed, _ = mimetypes.guess_type(att_name)
+            att_type = guessed or "application/octet-stream"
+        maintype, subtype = (_sanitize_header_value(p) for p in att_type.split("/", 1))
+        if not maintype or not subtype:
+            maintype, subtype = "application", "octet-stream"
+
+        att_bytes: Optional[bytes] = None
+        if isinstance(att.get("content"), str) and att["content"]:
+            try:
+                att_bytes = base64.b64decode(att["content"])
+            except Exception:
+                att_bytes = None
+        elif blob_fetcher and att.get("blobId"):
+            try:
+                att_bytes = blob_fetcher(str(att["blobId"]), att_name, f"{maintype}/{subtype}")
+            except Exception:
+                att_bytes = None
+
+        if att_bytes is None:
+            continue
+
+        att_cid = _sanitize_header_value(att.get("cid") or "").strip("<>")
+        att_disp = _sanitize_header_value(att.get("disposition") or "").lower()
+        if att_cid and att_disp == "inline":
+            msg.add_attachment(
+                att_bytes,
+                maintype=maintype,
+                subtype=subtype,
+                filename=att_name,
+                cid=f"<{att_cid}>",
+                disposition="inline",
+            )
+        else:
+            msg.add_attachment(
+                att_bytes,
+                maintype=maintype,
+                subtype=subtype,
+                filename=att_name,
+            )
+
     return msg
 
 
 def jmap_item_to_mail_record(
     item: Dict[str, Any],
     mailbox_map: Optional[Dict[str, str]] = None,
+    blob_fetcher: Optional[Callable[[str, str, str], Optional[bytes]]] = None,
 ) -> MailRecord:
     """Transform an RFC 8621 JMAP Email dictionary into a unified MailRecord."""
     mb_map = mailbox_map or {}
@@ -585,7 +1039,7 @@ def jmap_item_to_mail_record(
     if not folder_parts:
         folder_parts = ["Inbox"]
 
-    msg = jmap_item_to_email_message(item, mb_map)
+    msg = jmap_item_to_email_message(item, mb_map, blob_fetcher=blob_fetcher)
     raw_bytes = msg.as_bytes()
 
     keywords = item.get("keywords") or {}
@@ -647,13 +1101,29 @@ def iter_jmap_records(
     else:
         data = file_or_data
 
-    # Extract email dictionaries
+    # Extract email dictionaries and optional mailbox ID -> name mapping
     email_items: List[Dict[str, Any]] = []
+    mailbox_map: Dict[str, str] = {}
 
     if isinstance(data, dict):
+        if isinstance(data.get("mailboxes"), dict):
+            for k, v in data["mailboxes"].items():
+                if isinstance(v, str) and v.strip():
+                    mailbox_map[str(k)] = v.strip()
+        elif isinstance(data.get("mailboxes"), list):
+            for mb in data["mailboxes"]:
+                if isinstance(mb, dict) and mb.get("id") and mb.get("name"):
+                    mailbox_map[str(mb["id"])] = str(mb["name"])
+
         if "methodResponses" in data:
             for resp in data["methodResponses"]:
-                if isinstance(resp, list) and len(resp) >= 2 and resp[0] == "Email/get":
+                if not (isinstance(resp, list) and len(resp) >= 2 and isinstance(resp[1], dict)):
+                    continue
+                if resp[0] == "Mailbox/get":
+                    for mb in resp[1].get("list", []):
+                        if isinstance(mb, dict) and mb.get("id") and mb.get("name"):
+                            mailbox_map[str(mb["id"])] = str(mb["name"])
+                elif resp[0] == "Email/get":
                     email_items.extend(resp[1].get("list", []))
         elif "list" in data and isinstance(data["list"], list):
             email_items.extend(data["list"])
@@ -665,7 +1135,7 @@ def iter_jmap_records(
                 email_items.append(entry)
 
     for item in email_items:
-        rec = jmap_item_to_mail_record(item)
+        rec = jmap_item_to_mail_record(item, mailbox_map=mailbox_map or None)
         if folder_parts:
             rec.folder_parts = list(folder_parts)
         if rec.is_deleted and not include_deleted:
@@ -682,98 +1152,370 @@ def export_jmap(
     checkpoint_file: Optional[str] = None,
     max_per_folder: Optional[int] = None,
     insecure: bool = False,
+    log_file: Optional[str] = None,
+    log_summary_file: Optional[str] = None,
+    log_level: str = "INFO",
+    logger: Optional[JmapOperationLogger] = None,
+    show_progress: bool = True,
+    quiet: bool = False,
+    eta_history_path: Optional[str] = None,
+    use_eta_history: bool = True,
 ) -> int:
     """Connect to a JMAP server, stream all emails, and export to PST, MBOX, or EML."""
     safe_output = _safe_output_path(output)
-    client = JmapClient(session_url=session_url, token=token, insecure=insecure)
-    print(f"[*] Connecting to JMAP session: {session_url}...")
-    client.connect()
-    print(f"[*] Authenticated as primary mail account: {client.account_id}")
+    eff_progress = bool(show_progress and not quiet)
+    owns_logger = False
+    jlog: Optional[JmapOperationLogger] = logger
+    if jlog is None and (log_file or log_summary_file):
+        jlog = JmapOperationLogger(
+            log_file=log_file,
+            summary_file=log_summary_file,
+            min_level=log_level,
+            secrets=[token] if token else None,
+        )
+        owns_logger = True
+    elif jlog is not None and token:
+        jlog.register_secret(token)
 
-    chk: Dict[str, Any] = {}
-    if checkpoint_file and os.path.isfile(checkpoint_file):
+    try:
+        client = JmapClient(session_url=session_url, token=token, insecure=insecure, logger=jlog)
+        if not quiet:
+            print(f"[*] Connecting to JMAP session: {session_url}...")
+        client.connect()
+        if not quiet:
+            print(f"[*] Authenticated as primary mail account: {client.account_id}")
+
+        chk: Dict[str, Any] = {}
+        if checkpoint_file and os.path.isfile(checkpoint_file):
+            try:
+                with open(checkpoint_file, "r", encoding="utf-8") as fp:
+                    chk = json.load(fp)
+                if not quiet:
+                    print(
+                        f"[*] Resuming from checkpoint: {checkpoint_file} "
+                        f"({chk.get('total_messages_migrated', 0)} previously migrated)"
+                    )
+            except Exception as e:
+                print(f"[!] Warning: could not load checkpoint file ({e}), starting fresh.")
+                if jlog:
+                    jlog.log_reconciliation_error(
+                        code="CHECKPOINT_LOAD_ERROR",
+                        message=f"Could not load checkpoint file '{checkpoint_file}': {e}",
+                        severity="WARN",
+                    )
+                chk = {}
+
+        out_low = safe_output.lower()
+        mbox_exts = (".mbox", ".mbx", ".mbox.gz", ".mbox.bz2", ".mbox.xz")
+        inferred_fmt = target_format or ("pst" if out_low.endswith(".pst") else ("mbox" if out_low.endswith(mbox_exts) else "eml"))
+
+        if jlog:
+            jlog.log_sync_start(
+                session_url=session_url,
+                account_id=client.account_id,
+                output=safe_output,
+                target_format=inferred_fmt,
+                folders_filter=folders,
+                checkpoint_file=checkpoint_file,
+                previously_migrated=int(chk.get("total_messages_migrated", 0) or 0),
+                max_per_folder=max_per_folder,
+            )
+
+        raw_items: List[Dict[str, Any]] = []
+        combined_mb_map: Dict[str, str] = {}
+        for item, mb_map in client.iter_all_items(
+            folder_filter=folders,
+            checkpoint=chk,
+            max_per_folder=max_per_folder,
+            show_progress=eff_progress,
+            eta_history_path=eta_history_path,
+            use_eta_history=use_eta_history,
+        ):
+            if mb_map:
+                combined_mb_map.update(mb_map)
+            if client.session.download_url and item.get("attachments"):
+                enriched_atts = []
+                for att in item["attachments"]:
+                    if isinstance(att, dict) and att.get("blobId") and not att.get("content"):
+                        blob = client.download_blob(
+                            str(att["blobId"]),
+                            name=str(att.get("name") or "attachment.bin"),
+                            content_type=str(att.get("type") or "application/octet-stream"),
+                            email_id=str(item.get("id") or ""),
+                        )
+                        if blob is not None:
+                            att_copy = dict(att)
+                            att_copy["content"] = base64.b64encode(blob).decode("ascii")
+                            enriched_atts.append(att_copy)
+                            continue
+                    enriched_atts.append(att)
+                item = dict(item)
+                item["attachments"] = enriched_atts
+            raw_items.append(item)
+
+        total_count = len(raw_items)
+        if not quiet:
+            print(f"[*] Retrieved {total_count} emails via JMAP.")
+
+        if total_count == 0:
+            if checkpoint_file:
+                chk["timestamp"] = datetime.now(timezone.utc).isoformat()
+                try:
+                    with open(checkpoint_file, "w", encoding="utf-8") as fp:
+                        json.dump(chk, fp, indent=2)
+                except Exception as e:
+                    if jlog:
+                        jlog.log_reconciliation_error(
+                            code="CHECKPOINT_SAVE_ERROR",
+                            message=f"Failed to save checkpoint file '{checkpoint_file}': {e}",
+                            severity="WARN",
+                        )
+            if jlog:
+                jlog.set_exported_count(0)
+                jlog.log_sync_complete()
+            return 0
+
+        import tempfile
+        with tempfile.NamedTemporaryFile("w", suffix=".jmap", encoding="utf-8", delete=False) as tf:
+            temp_path = tf.name
+            method_responses: List[List[Any]] = []
+            if combined_mb_map:
+                method_responses.append([
+                    "Mailbox/get",
+                    {
+                        "accountId": client.account_id,
+                        "list": [{"id": mb_id, "name": mb_name} for mb_id, mb_name in combined_mb_map.items()],
+                    },
+                    "m0",
+                ])
+            method_responses.append([
+                "Email/get",
+                {
+                    "accountId": client.account_id,
+                    "list": raw_items,
+                },
+                "e0",
+            ])
+            jmap_export = {
+                "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+                "methodResponses": method_responses,
+            }
+            json.dump(jmap_export, tf, indent=2)
+
+        sub_args = [temp_path, safe_output]
+        if quiet:
+            sub_args.append("--quiet")
+        elif not eff_progress:
+            sub_args.append("--no-progress")
+        if not use_eta_history:
+            sub_args.append("--no-eta-history")
+        elif eta_history_path:
+            sub_args.extend(["--eta-history", eta_history_path])
+
         try:
-            with open(checkpoint_file, "r", encoding="utf-8") as fp:
-                chk = json.load(fp)
-            print(f"[*] Resuming from checkpoint: {checkpoint_file} ({chk.get('total_messages_migrated', 0)} previously migrated)")
-        except Exception as e:
-            print(f"[!] Warning: could not load checkpoint file ({e}), starting fresh.")
-            chk = {}
+            if inferred_fmt == "pst":
+                import mail2pst
+                if not quiet:
+                    print(f"[*] Exporting to Outlook PST: {safe_output}...")
+                mail2pst.main(sub_args, prog="mail2jmap")
+            elif inferred_fmt == "mbox":
+                import mail2mbox
+                if not quiet:
+                    print(f"[*] Exporting to MBOX: {safe_output}...")
+                mail2mbox.main(sub_args, prog="mail2jmap")
+            else:
+                import mail2eml
+                if not quiet:
+                    print(f"[*] Exporting to EML directory: {safe_output}...")
+                mail2eml.main(sub_args, prog="mail2jmap")
+        finally:
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
 
-    out_low = safe_output.lower()
-    inferred_fmt = target_format or ("pst" if out_low.endswith(".pst") else ("mbox" if out_low.endswith((".mbox", ".mbox.gz")) else "eml"))
+        # Post-export reconciliation count check for EML / MBOX targets
+        exported_count = total_count
+        if jlog and inferred_fmt in ("eml", "mbox") and os.path.exists(safe_output):
+            try:
+                exported_count = sum(1 for _ in mail_formats.iter_mail_records(safe_output, include_deleted=True))
+                non_deleted_expected = sum(
+                    1 for it in raw_items if not ((it.get("keywords") or {}).get("$deleted"))
+                )
+                if exported_count != non_deleted_expected:
+                    jlog.log_reconciliation_error(
+                        code="EXPORT_COUNT_MISMATCH",
+                        message=(
+                            f"Exported {exported_count} message(s) to '{safe_output}', "
+                            f"expected {non_deleted_expected} non-deleted JMAP message(s)."
+                        ),
+                        expected=non_deleted_expected,
+                        actual=exported_count,
+                    )
+            except Exception as exc:
+                jlog.log_reconciliation_error(
+                    code="EXPORT_VERIFICATION_ERROR",
+                    message=f"Could not verify exported output '{safe_output}': {exc}",
+                    severity="WARN",
+                )
 
-    raw_items: List[Dict[str, Any]] = []
-    for item, mb_map in client.iter_all_items(folder_filter=folders, checkpoint=chk, max_per_folder=max_per_folder):
-        raw_items.append(item)
-
-    total_count = len(raw_items)
-    print(f"[*] Retrieved {total_count} emails via JMAP.")
-
-    if total_count == 0:
         if checkpoint_file:
             chk["timestamp"] = datetime.now(timezone.utc).isoformat()
+            chk["status"] = "completed"
             try:
                 with open(checkpoint_file, "w", encoding="utf-8") as fp:
                     json.dump(chk, fp, indent=2)
-            except Exception:
-                pass
-        return 0
+                if not quiet:
+                    print(f"[*] Saved final checkpoint state to: {checkpoint_file}")
+            except Exception as e:
+                print(f"[!] Warning: Failed to save checkpoint file: {e}")
+                if jlog:
+                    jlog.log_reconciliation_error(
+                        code="CHECKPOINT_SAVE_ERROR",
+                        message=f"Failed to save final checkpoint file '{checkpoint_file}': {e}",
+                        severity="WARN",
+                    )
 
-    import tempfile
-    with tempfile.NamedTemporaryFile("w", suffix=".jmap", encoding="utf-8", delete=False) as tf:
-        temp_path = tf.name
-        jmap_export = {
-            "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
-            "methodResponses": [
-                [
-                    "Email/get",
-                    {
-                        "accountId": client.account_id,
-                        "list": raw_items,
-                    },
-                    "e0",
-                ]
-            ],
-        }
-        json.dump(jmap_export, tf, indent=2)
+        if jlog:
+            jlog.set_exported_count(exported_count)
+            jlog.log_sync_complete()
 
-    try:
-        if inferred_fmt == "pst":
-            import mail2pst
-            print(f"[*] Exporting to Outlook PST: {safe_output}...")
-            mail2pst.main([temp_path, safe_output], prog="mail2jmap")
-        elif inferred_fmt == "mbox":
-            import mail2mbox
-            print(f"[*] Exporting to MBOX: {safe_output}...")
-            mail2mbox.main([temp_path, safe_output], prog="mail2jmap")
-        else:
-            import mail2eml
-            print(f"[*] Exporting to EML directory: {safe_output}...")
-            mail2eml.main([temp_path, safe_output], prog="mail2jmap")
+        return total_count
+    except Exception as exc:
+        if jlog:
+            jlog.log_sync_complete(status="failed", error=str(exc))
+        raise
     finally:
-        try:
-            os.remove(temp_path)
-        except OSError:
-            pass
-
-    if checkpoint_file:
-        chk["timestamp"] = datetime.now(timezone.utc).isoformat()
-        chk["status"] = "completed"
-        try:
-            with open(checkpoint_file, "w", encoding="utf-8") as fp:
-                json.dump(chk, fp, indent=2)
-            print(f"[*] Saved final checkpoint state to: {checkpoint_file}")
-        except Exception as e:
-            print(f"[!] Warning: Failed to save checkpoint file: {e}")
-
-    return total_count
+        if owns_logger and jlog is not None:
+            jlog.close()
 
 
-def main(argv: Optional[List[str]] = None) -> None:
+def build_export_arg_parser(prog: Optional[str] = None) -> argparse.ArgumentParser:
+    base_prog = prog or "mail2jmap"
+    ap = argparse.ArgumentParser(
+        prog=f"{base_prog} export",
+        description="Dump a structured JMAP telemetry log (.jsonl) directly to a formatted CSV file.",
+    )
+    ap.add_argument(
+        "input",
+        help="Path to structured JMAP telemetry log file (.jsonl)",
+    )
+    ap.add_argument(
+        "output",
+        nargs="?",
+        default=None,
+        help="Destination CSV file path, or '-' to stream CSV to stdout (default: <input>.csv)",
+    )
+    ap.add_argument(
+        "-o", "--out",
+        dest="out_flag",
+        default=None,
+        help="Destination CSV file path, or '-' for stdout (overrides positional output)",
+    )
+    ap.add_argument(
+        "--level",
+        choices=list(VALID_LOG_LEVELS),
+        default=None,
+        help="Filter exported events to a specific severity level (DEBUG, INFO, WARN, ERROR)",
+    )
+    ap.add_argument(
+        "--event",
+        dest="event_type",
+        default=None,
+        help="Filter by event type or comma-separated event types (e.g. api_call,reconciliation_error)",
+    )
+    ap.add_argument(
+        "--folder",
+        default=None,
+        help="Filter by mailbox folder name or mailbox ID (case-insensitive substring)",
+    )
+    ap.add_argument(
+        "--method",
+        default=None,
+        help="Filter by JMAP method or HTTP method name (e.g. Email/get, POST)",
+    )
+    ap.add_argument(
+        "--search",
+        default=None,
+        help="Case-insensitive substring filter across message, error, code, folder, method, and filename",
+    )
+    ap.add_argument(
+        "--since",
+        default=None,
+        help="Include only events at or after this ISO-8601 UTC timestamp",
+    )
+    ap.add_argument(
+        "--until",
+        default=None,
+        help="Include only events at or before this ISO-8601 UTC timestamp",
+    )
+    ap.add_argument(
+        "--include-raw",
+        action="store_true",
+        help="Include a raw_json column containing each original JSONL record",
+    )
+    ap.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Print structured JSON export summary",
+    )
+    ap.add_argument(
+        "-q", "--quiet",
+        action="store_true",
+        help="Suppress human-readable export confirmation message",
+    )
+    return ap
+
+
+def run_export_cli(argv: List[str], prog: Optional[str] = None) -> None:
+    ap = build_export_arg_parser(prog=prog)
+    args = ap.parse_args(argv)
+    output_path = args.out_flag if args.out_flag is not None else (args.output or default_csv_output_path(args.input))
+    try:
+        summary = export_jmap_log_to_csv(
+            args.input,
+            output_path,
+            level=args.level,
+            event_type=args.event_type,
+            folder=args.folder,
+            method=args.method,
+            search=args.search,
+            since=args.since,
+            until=args.until,
+            include_raw_json=bool(args.include_raw),
+        )
+    except (FileNotFoundError, CsvExportError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(2)
+
+    if output_path.strip() == "-":
+        if args.as_json:
+            print(json.dumps(summary, indent=2), file=sys.stderr)
+        return
+
+    if args.as_json:
+        print(json.dumps(summary, indent=2))
+    elif not args.quiet:
+        print(format_csv_export_summary(summary))
+
+
+def main(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> None:
+    argv_list = list(sys.argv[1:] if argv is None else argv)
+    if argv_list and argv_list[0].lower() in ("export", "export-csv"):
+        run_export_cli(argv_list[1:], prog=prog)
+        return
+
+    base_prog = prog or "mail2jmap"
     parser = argparse.ArgumentParser(
-        prog="mail2jmap",
+        prog=base_prog,
         description="Synchronize email directly from Fastmail or RFC 8620/8621 JMAP servers into PST, MBOX, or EML.",
+        epilog=(
+            "Subcommands:\n"
+            f"  {base_prog} export <log.jsonl> [output.csv]  Dump a structured JMAP telemetry log to formatted CSV.\n"
+            f"  Run `{base_prog} export --help` for filtering and output options."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
         "--session-url",
@@ -804,18 +1546,66 @@ def main(argv: Optional[List[str]] = None) -> None:
         help="Maximum messages to retrieve per mailbox",
     )
     parser.add_argument(
+        "--log-file", "--jmap-log",
+        dest="log_file",
+        help="Path to write structured JMAP operations log (.jsonl) capturing sync progress, API response times, and reconciliation errors",
+    )
+    parser.add_argument(
+        "--export-log-csv",
+        dest="export_log_csv",
+        default=None,
+        help="Optional path to automatically dump the structured --log-file telemetry log to formatted CSV after sync finishes",
+    )
+    parser.add_argument(
+        "--log-summary",
+        dest="log_summary",
+        help="Optional path to write final structured JMAP JSON summary report",
+    )
+    parser.add_argument(
+        "--log-level",
+        default="INFO",
+        choices=["DEBUG", "INFO", "WARN", "ERROR"],
+        help="Minimum severity level written to --log-file (default: INFO)",
+    )
+    parser.add_argument(
+        "--no-progress",
+        action="store_true",
+        help="Disable live CLI progress bar and ETA output",
+    )
+    parser.add_argument(
+        "--eta-history",
+        dest="eta_history",
+        default=None,
+        help="Path to JSON file storing historical throughput for predictive ETA",
+    )
+    parser.add_argument(
+        "--no-eta-history",
+        action="store_true",
+        help="Disable loading/saving historical transfer throughput for predictive ETA",
+    )
+    parser.add_argument(
+        "-q", "--quiet",
+        action="store_true",
+        help="Suppress progress and informational output, showing only errors",
+    )
+    parser.add_argument(
         "--insecure",
         action="store_true",
         help="Deprecated (rejected): TLS certificate verification is strictly enforced (CERT_NONE is prohibited)",
     )
 
-    args = parser.parse_args(argv)
+    args = parser.parse_args(argv_list)
+    if args.export_log_csv and not args.log_file:
+        parser.error("--export-log-csv requires --log-file (or --jmap-log) to capture telemetry records.")
+
     token = args.token if args.token is not None else os.environ.get("MAIL2MAIL_JMAP_TOKEN", "")
     if not token:
         parser.error("JMAP API token is required via --token or MAIL2MAIL_JMAP_TOKEN environment variable.")
 
     folder_list = [f.strip() for f in args.folders.split(",") if f.strip()] if args.folders else None
 
+    started = time.monotonic()
+    exit_code = 0
     try:
         count = export_jmap(
             session_url=args.session_url,
@@ -825,14 +1615,36 @@ def main(argv: Optional[List[str]] = None) -> None:
             checkpoint_file=args.checkpoint,
             max_per_folder=args.max_per_folder,
             insecure=args.insecure,
+            log_file=args.log_file,
+            log_summary_file=args.log_summary,
+            log_level=args.log_level,
+            show_progress=(not args.quiet and not args.no_progress),
+            quiet=args.quiet,
+            eta_history_path=args.eta_history,
+            use_eta_history=(not args.no_eta_history),
         )
-        print(f"[+] Successfully migrated {count} messages via JMAP to: {args.out}")
+        elapsed = time.monotonic() - started
+        if not args.quiet:
+            print(f"[+] Successfully migrated {count} messages via JMAP to: {args.out} in {format_duration(elapsed)}")
     except KeyboardInterrupt:
         print("\n[!] Migration paused by user.")
-        sys.exit(130)
+        exit_code = 130
     except Exception as e:
         print(f"\n[ERROR] JMAP migration failed: {e}", file=sys.stderr)
-        sys.exit(1)
+        exit_code = 1
+    finally:
+        if args.export_log_csv and args.log_file and os.path.isfile(args.log_file):
+            try:
+                csv_summary = export_jmap_log_to_csv(args.log_file, args.export_log_csv)
+                if not args.quiet and args.export_log_csv.strip() != "-":
+                    print(format_csv_export_summary(csv_summary))
+            except (CsvExportError, OSError) as exc:
+                print(f"[ERROR] Failed to export JMAP telemetry CSV: {exc}", file=sys.stderr)
+                if exit_code == 0:
+                    exit_code = 2
+
+    if exit_code != 0:
+        sys.exit(exit_code)
 
 
 if __name__ == "__main__":

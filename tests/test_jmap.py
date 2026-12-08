@@ -534,6 +534,56 @@ class TestJmapRFCCompliance(unittest.TestCase):
         records = list(mail_formats.iter_mail_records(out_mbox))
         self.assertEqual(len(records), 1)
 
+    def test_jmap_rejects_empty_and_whitespace_bearer_tokens(self) -> None:
+        """Verify JmapSession refuses empty, whitespace-only, or space-containing Bearer tokens."""
+        prev = os.environ.pop("MAIL2MAIL_JMAP_TOKEN", None)
+        try:
+            for bad_token in ("", "   ", "token with spaces", "tok\ten"):
+                session = mail2jmap.JmapSession(
+                    f"http://127.0.0.1:{self.port}/jmap/session",
+                    token=bad_token,
+                )
+                with self.assertRaises(mail2jmap.JmapError) as ctx:
+                    session.connect()
+                self.assertIn("Bearer token", str(ctx.exception))
+        finally:
+            if prev is not None:
+                os.environ["MAIL2MAIL_JMAP_TOKEN"] = prev
+
+    def test_jmap_401_auth_failure_redacts_token_in_error_and_logs(self) -> None:
+        """Verify HTTP 401 responses raise clear Bearer auth diagnostics without leaking the token."""
+        secret_tok = "fmu1-top-secret-auth-token-98765"
+
+        class UnauthorizedHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                body = f"Invalid token: {secret_tok}".encode("utf-8")
+                self.send_response(401)
+                self.send_header("WWW-Authenticate", 'Bearer realm="jmap"')
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        unauth_srv = http.server.HTTPServer(("127.0.0.1", 0), UnauthorizedHandler)
+        unauth_thread = threading.Thread(target=unauth_srv.serve_forever, daemon=True)
+        unauth_thread.start()
+        try:
+            session = mail2jmap.JmapSession(
+                f"http://127.0.0.1:{unauth_srv.server_port}/jmap/session",
+                token=secret_tok,
+            )
+            with self.assertRaises(mail2jmap.JmapError) as ctx:
+                session.connect()
+            err_text = str(ctx.exception)
+            self.assertIn("authentication failed", err_text.lower())
+            self.assertIn("401", err_text)
+            self.assertNotIn(secret_tok, err_text)
+        finally:
+            unauth_srv.shutdown()
+            unauth_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

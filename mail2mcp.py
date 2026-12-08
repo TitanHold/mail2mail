@@ -25,11 +25,15 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 import mail_audit
+import mail_batch
+import mail_csv_export
 import mail_formats
+import mail_inspect
+import mail_validate
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "mail2mail-mcp"
-SERVER_VERSION = "2.3.0"
+SERVER_VERSION = mail_inspect.MAIL2MAIL_VERSION
 
 SUBPROCESS_TIMEOUT_SEC = 300
 MAX_SUBPROCESS_OUTPUT_BYTES = 256 * 1024  # 256 KiB cap on captured CLI output
@@ -78,166 +82,12 @@ def _run_cli_subprocess(cmd: List[str], op_name: str) -> str:
 
 def get_system_info() -> Dict[str, Any]:
     """Inspect local operating environment and toolchain availability."""
-    is_windows = sys.platform == "win32"
-    has_win32com = False
-    outlook_available = False
-
-    if is_windows:
-        try:
-            import win32com.client  # type: ignore
-
-            has_win32com = True
-        except ImportError:
-            pass
-
-        try:
-            import winreg
-
-            with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, "Outlook.Application"):
-                outlook_available = True
-        except (OSError, ImportError):
-            pass
-
-    return {
-        "server": SERVER_NAME,
-        "version": SERVER_VERSION,
-        "python_version": platform.python_version(),
-        "platform": sys.platform,
-        "os_name": platform.system(),
-        "windows_com_available": has_win32com,
-        "microsoft_outlook_installed": outlook_available,
-        "pst_export_supported_locally": outlook_available,
-        "pst_note": (
-            "Local PST export is available via Outlook COM."
-            if outlook_available
-            else (
-                "PST creation in mail2mail requires Microsoft Outlook on Windows. "
-                "For native cross-platform MS-PST binary generation on Linux/macOS without Outlook, "
-                "use the companion pure-Rust tool 'mail2rust' (https://github.com/adpaolucci/mail2rust)."
-            )
-        ),
-        "supported_formats": [
-            "MBOX (mboxo, mboxrd)",
-            "Thunderbird (ImapMail/Mail, .sbd, .msf)",
-            "Maildir / Maildir++ (cur, new, tmp, :2,FRS flags)",
-            "Apple Mail (.emlx, .mbox, .imapmbox)",
-            "Outlook .msg (MS-CFB Compound File Binary)",
-            "Outlook for Mac .olm (ZIP + XML reconstruction)",
-            "Outlook .pst (via Outlook MAPI on Windows)",
-            "MH / Sylpheed / Claws Mail (.mh_sequences)",
-            "MMDF (\x01\x01\x01\x01) & Emacs Babyl",
-            "JMAP RFC 8620 / RFC 8621 (Fastmail)",
-            "RFC 5322 .eml Directory Trees",
-            "Compressed Archives (.gz, .bz2, .xz, .zip, .tar)",
-        ],
-    }
+    return mail_inspect.get_system_info(server_name=SERVER_NAME, version=SERVER_VERSION)
 
 
 def classify_mailbox_format(path: str) -> Dict[str, Any]:
     """Classify mailbox format from file header magic bytes or directory layout."""
-    norm_path = os.path.normpath(path)
-    if not os.path.exists(norm_path):
-        raise FileNotFoundError(f"Path does not exist: {path}")
-
-    is_dir = os.path.isdir(norm_path)
-    size_bytes = 0
-
-    if not is_dir:
-        size_bytes = os.path.getsize(norm_path)
-        with open(norm_path, "rb") as f:
-            header = f.read(512)
-        fmt = mail_formats._sniff_stream_format(header)
-        ext = os.path.splitext(norm_path)[1].lower()
-
-        format_names = {
-            "pst": "Microsoft Outlook Personal Storage Table (Unicode PST)",
-            "msg": "Microsoft Outlook Item (Compound File Binary Format)",
-            "zip": "ZIP Compressed Archive (e.g. Google Takeout)",
-            "gz": "Gzip Compressed Mailbox",
-            "bz2": "Bzip2 Compressed Mailbox",
-            "xz": "LZMA/XZ Compressed Mailbox",
-            "tar": "TAR Unix Archive",
-            "mmdf": "MMDF Mailbox Format",
-            "babyl": "Emacs Babyl Mailbox Format",
-            "jmap": "JMAP RFC 8620 / 8621 JSON Payload",
-            "mbox": "Standard MBOX Mailbox (mboxo / mboxrd)",
-            "emlx": "Apple Mail Message (.emlx)",
-            "eml": "Standard RFC 5322 MIME Message (.eml)",
-        }
-        name = format_names.get(fmt, f"Generic ({ext or 'unknown'})")
-        return {
-            "path": norm_path,
-            "format": fmt.upper(),
-            "format_name": name,
-            "size_bytes": size_bytes,
-            "size_human": f"{size_bytes / (1024 * 1024):.2f} MB",
-            "is_directory": False,
-            "recommended_action": "mail2mail_convert or mail2mail_audit",
-        }
-    else:
-        total_files = 0
-        has_cur = False
-        has_new = False
-        has_sbd = False
-        has_eml = False
-        has_msg = False
-        has_numbered = False
-
-        for root, dirs, files in os.walk(norm_path):
-            total_files += len(files)
-            for d in dirs:
-                dl = d.lower()
-                if dl == "cur":
-                    has_cur = True
-                elif dl == "new":
-                    has_new = True
-                elif dl.endswith(".sbd"):
-                    has_sbd = True
-            for f in files:
-                fl = f.lower()
-                try:
-                    size_bytes += os.path.getsize(os.path.join(root, f))
-                except OSError:
-                    pass
-                if fl.endswith(".eml"):
-                    has_eml = True
-                elif fl.endswith(".msg"):
-                    has_msg = True
-                elif fl.isdigit():
-                    has_numbered = True
-
-        if has_cur and has_new:
-            fmt = "MAILDIR"
-            name = "Maildir / Maildir++ Directory Hierarchy"
-        elif has_sbd:
-            fmt = "THUNDERBIRD"
-            name = "Mozilla Thunderbird Profile / ImapMail Directory"
-        elif norm_path.lower().endswith(".mbox") or norm_path.lower().endswith(".imapmbox"):
-            fmt = "APPLE_MBOX"
-            name = "Apple Mail Directory Bundle"
-        elif has_numbered:
-            fmt = "MH"
-            name = "MH / Sylpheed / Claws Mail Numbered Message Store"
-        elif has_eml:
-            fmt = "EML_TREE"
-            name = "RFC 5322 EML Directory Tree"
-        elif has_msg:
-            fmt = "MSG_TREE"
-            name = "Outlook .MSG File Directory Tree"
-        else:
-            fmt = "DIRECTORY"
-            name = "Generic Directory Mailbox Store"
-
-        return {
-            "path": norm_path,
-            "format": fmt,
-            "format_name": name,
-            "size_bytes": size_bytes,
-            "size_human": f"{size_bytes / (1024 * 1024):.2f} MB",
-            "file_count": total_files,
-            "is_directory": True,
-            "recommended_action": "mail2mail_convert",
-        }
+    return mail_inspect.classify_mailbox_format(path)
 
 
 def _safe_cli_path(raw: str, label: str) -> str:
@@ -478,6 +328,129 @@ def run_split(
     }
 
 
+def run_validate(
+    path: str,
+    expected_format: Optional[str] = None,
+    source_path: Optional[str] = None,
+    strict: bool = False,
+    include_deleted: bool = False,
+    max_issues: int = 200,
+) -> Dict[str, Any]:
+    """Validate generated mailbox files against original format specifications."""
+    norm_path = _safe_cli_path(path, "path")
+    norm_source = (
+        _safe_cli_path(source_path, "source_path")
+        if isinstance(source_path, str) and source_path.strip()
+        else None
+    )
+    if not os.path.exists(norm_path):
+        raise FileNotFoundError(f"Path not found: {path}")
+    if norm_source is not None and not os.path.exists(norm_source):
+        raise FileNotFoundError(f"Source path not found: {source_path}")
+
+    return mail_validate.validate_mailbox(
+        path=norm_path,
+        expected_format=expected_format,
+        source_path=norm_source,
+        strict=bool(strict),
+        max_issues=max(1, int(max_issues or 200)),
+        include_deleted=bool(include_deleted),
+    )
+
+
+def run_batch(
+    manifest_path: str,
+    dry_run: bool = False,
+    on_error: Optional[str] = None,
+    concurrency: Optional[int] = None,
+    only_jobs: Optional[List[str]] = None,
+    skip_jobs: Optional[List[str]] = None,
+    checkpoint: Optional[str] = None,
+    resume: bool = False,
+    report: Optional[str] = None,
+    validate_after: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """Execute a configuration-based JSON batch manifest of queued mailbox conversions."""
+    norm_manifest = _safe_cli_path(manifest_path, "manifest_path")
+    norm_checkpoint = (
+        _safe_cli_path(checkpoint, "checkpoint")
+        if isinstance(checkpoint, str) and checkpoint.strip()
+        else None
+    )
+    norm_report = (
+        _safe_cli_path(report, "report")
+        if isinstance(report, str) and report.strip()
+        else None
+    )
+    if not os.path.isfile(norm_manifest):
+        raise FileNotFoundError(f"Batch manifest not found: {manifest_path}")
+
+    return mail_batch.run_batch(
+        manifest_or_path=norm_manifest,
+        dry_run=bool(dry_run),
+        on_error_override=on_error,
+        concurrency_override=concurrency,
+        only_jobs=only_jobs,
+        skip_jobs=skip_jobs,
+        checkpoint_path=norm_checkpoint,
+        resume=bool(resume),
+        report_path=norm_report,
+        validate_after_override=validate_after,
+        install_signal_handlers=False,
+    )
+
+
+def run_export_csv(
+    kind: str,
+    input_path: str,
+    output_path: str,
+    *,
+    level: Optional[str] = None,
+    event_type: Optional[str] = None,
+    folder: Optional[str] = None,
+    method: Optional[str] = None,
+    search: Optional[str] = None,
+    since: Optional[str] = None,
+    until: Optional[str] = None,
+    include_raw_json: bool = False,
+    status: Optional[str] = None,
+    target_format: Optional[str] = None,
+    include_options: bool = False,
+) -> Dict[str, Any]:
+    """Export a JMAP telemetry JSONL log or batch queue JSON file to spreadsheet-safe CSV."""
+    norm_in = _safe_cli_path(input_path, "input_path")
+    norm_out = _safe_cli_path(output_path, "output_path")
+    if not os.path.isfile(norm_in):
+        raise FileNotFoundError(f"Input file not found: {input_path}")
+
+    norm_kind = str(kind or "").strip().lower()
+    if norm_kind == "jmap_log":
+        summary = mail_csv_export.export_jmap_log_to_csv(
+            norm_in,
+            norm_out,
+            level=level,
+            event_type=event_type,
+            folder=folder,
+            method=method,
+            search=search,
+            since=since,
+            until=until,
+            include_raw_json=bool(include_raw_json),
+        )
+    elif norm_kind == "batch_queue":
+        summary = mail_csv_export.export_batch_queue_to_csv(
+            norm_in,
+            norm_out,
+            status=status,
+            target_format=target_format,
+            include_options=bool(include_options),
+        )
+    else:
+        raise ValueError(f"Unsupported export kind {kind!r}; expected 'jmap_log' or 'batch_queue'.")
+
+    return {"status": "success", **summary}
+
+
 def get_tools_manifest() -> List[Dict[str, Any]]:
     """Return JSON schema definitions for all exposed tools."""
     return [
@@ -558,13 +531,209 @@ def get_tools_manifest() -> List[Dict[str, Any]]:
                 "required": ["source", "destination_dir"],
             },
         },
+        {
+            "name": "mail2mail_validate",
+            "description": "Validate generated mailbox files against original format specifications (RFC 4155 MBOX, RFC 5322/MIME EML, MS-PST, MS-CFB/OXMSG, OLM, Maildir, EMLX, JMAP, MMDF, Babyl, MH) and optionally reconcile against the original source mailbox.",
+            "annotations": {"readOnlyHint": True, "destructiveHint": False},
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Path to generated mailbox file or directory to validate",
+                    },
+                    "expected_format": {
+                        "type": "string",
+                        "enum": [
+                            "mbox",
+                            "eml",
+                            "eml_tree",
+                            "pst",
+                            "msg",
+                            "olm",
+                            "maildir",
+                            "emlx",
+                            "jmap",
+                            "mmdf",
+                            "babyl",
+                            "mh",
+                            "zip",
+                            "tar",
+                        ],
+                        "description": "Optional expected format specification to verify against",
+                    },
+                    "source_path": {
+                        "type": "string",
+                        "description": "Optional original source mailbox path for post-conversion message count, header, and attachment reconciliation",
+                    },
+                    "strict": {
+                        "type": "boolean",
+                        "description": "Enable strict RFC/binary specification compliance checks (default: false)",
+                    },
+                    "include_deleted": {
+                        "type": "boolean",
+                        "description": "Include deleted/expunged messages during source reconciliation (default: false)",
+                    },
+                    "max_issues": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Maximum number of individual issues to include in the report (default: 200)",
+                    },
+                },
+                "required": ["path"],
+            },
+        },
+        {
+            "name": "mail2mail_batch",
+            "description": "Execute a JSON batch manifest containing multiple queued mailbox conversion jobs with dependency ordering, concurrency, checkpointing, and optional post-conversion validation.",
+            "annotations": {"readOnlyHint": False, "destructiveHint": False},
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "manifest_path": {
+                        "type": "string",
+                        "description": "Path to JSON batch manifest file containing queued conversion jobs",
+                    },
+                    "on_error": {
+                        "type": "string",
+                        "enum": ["continue", "stop"],
+                        "description": "Error handling policy override: 'continue' (default) or 'stop' (fail-fast)",
+                    },
+                    "concurrency": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional worker concurrency override for independent jobs",
+                    },
+                    "only_jobs": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional list of job IDs to execute",
+                    },
+                    "skip_jobs": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional list of job IDs to skip",
+                    },
+                    "checkpoint": {
+                        "type": "string",
+                        "description": "Optional JSON checkpoint file path for saving/resuming batch progress",
+                    },
+                    "resume": {
+                        "type": "boolean",
+                        "description": "Skip jobs previously marked succeeded in checkpoint (default: false)",
+                    },
+                    "report": {
+                        "type": "string",
+                        "description": "Optional path to write full JSON batch execution report",
+                    },
+                    "validate_after": {
+                        "type": "boolean",
+                        "description": "Run mail2mail_validate with source reconciliation after each job",
+                    },
+                    "dry_run": {
+                        "type": "boolean",
+                        "description": "Preview queued batch execution plan without writing files",
+                    },
+                    "confirm_destructive": {
+                        "type": "boolean",
+                        "description": "Must be true under --allow-mutating policy",
+                    },
+                },
+                "required": ["manifest_path"],
+            },
+        },
+        {
+            "name": "mail2mail_export_csv",
+            "description": "Export structured JMAP telemetry JSONL logs or batch conversion queue JSON reports directly to formatted, spreadsheet-safe CSV files.",
+            "annotations": {"readOnlyHint": False, "destructiveHint": False},
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "kind": {
+                        "type": "string",
+                        "enum": ["jmap_log", "batch_queue"],
+                        "description": "Dataset kind to export: 'jmap_log' (.jsonl telemetry) or 'batch_queue' (.json manifest/report)",
+                    },
+                    "input_path": {
+                        "type": "string",
+                        "description": "Path to source .jsonl JMAP telemetry log or .json batch queue file",
+                    },
+                    "output_path": {
+                        "type": "string",
+                        "description": "Destination .csv file path to write atomically",
+                    },
+                    "level": {
+                        "type": "string",
+                        "enum": ["DEBUG", "INFO", "WARN", "ERROR"],
+                        "description": "Optional log level filter (jmap_log only)",
+                    },
+                    "event_type": {
+                        "type": "string",
+                        "description": "Optional comma-separated event type filter (jmap_log only)",
+                    },
+                    "folder": {
+                        "type": "string",
+                        "description": "Optional mailbox name or ID substring filter (jmap_log only)",
+                    },
+                    "method": {
+                        "type": "string",
+                        "description": "Optional JMAP/HTTP method substring filter (jmap_log only)",
+                    },
+                    "search": {
+                        "type": "string",
+                        "description": "Optional free-text search query (jmap_log only)",
+                    },
+                    "since": {
+                        "type": "string",
+                        "description": "Optional ISO-8601 UTC start timestamp filter (jmap_log only)",
+                    },
+                    "until": {
+                        "type": "string",
+                        "description": "Optional ISO-8601 UTC end timestamp filter (jmap_log only)",
+                    },
+                    "include_raw_json": {
+                        "type": "boolean",
+                        "description": "Include raw JSON record column (jmap_log only)",
+                    },
+                    "status": {
+                        "type": "string",
+                        "enum": ["all", "running", "completed", "failed"],
+                        "description": "Optional task status filter (batch_queue only)",
+                    },
+                    "target_format": {
+                        "type": "string",
+                        "enum": ["all", "eml", "mbox", "pst"],
+                        "description": "Optional target format filter (batch_queue only)",
+                    },
+                    "include_options": {
+                        "type": "boolean",
+                        "description": "Include serialized extra job options column (batch_queue only)",
+                    },
+                    "dry_run": {
+                        "type": "boolean",
+                        "description": "Preview CSV export plan without writing files",
+                    },
+                    "confirm_destructive": {
+                        "type": "boolean",
+                        "description": "Must be true under --allow-mutating policy",
+                    },
+                },
+                "required": ["kind", "input_path", "output_path"],
+            },
+        },
     ]
 
 
 _SNAPSHOT_SEQ = itertools.count(1)
 _SNAPSHOT_LOCK = threading.Lock()
 _MAX_INLINE_BACKUP_BYTES = 4 * 1024 * 1024
-_ROLLBACK_ACTIONS = ("mail2mail_convert", "mail2mail_audit", "mail2mail_split")
+_ROLLBACK_ACTIONS = (
+    "mail2mail_convert",
+    "mail2mail_audit",
+    "mail2mail_split",
+    "mail2mail_batch",
+    "mail2mail_export_csv",
+)
 
 
 def _build_rollback_snapshot(
@@ -784,6 +953,51 @@ def _capture_split_prestate(args: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _capture_batch_prestate(args: Dict[str, Any]) -> Dict[str, Any]:
+    norm_manifest = _safe_cli_path(args["manifest_path"], "manifest_path")
+    target_states: List[Dict[str, Any]] = []
+    if os.path.isfile(norm_manifest):
+        try:
+            raw_data, resolved_dir = mail_batch.load_manifest_data(norm_manifest)
+            plan = mail_batch.normalize_and_validate_manifest(raw_data, manifest_dir=resolved_dir)
+            for j in plan["jobs"]:
+                if j["enabled"]:
+                    target_states.append(
+                        {
+                            "id": j["id"],
+                            "target": j["target"],
+                            "existed": os.path.exists(j["target"]),
+                        }
+                    )
+        except Exception:
+            pass
+    return {
+        "manifest_path": norm_manifest,
+        "targets": target_states,
+        "created_targets": [],
+    }
+
+
+def _capture_export_csv_prestate(args: Dict[str, Any]) -> Dict[str, Any]:
+    csv_path = _safe_cli_path(args["output_path"], "output_path")
+    csv_existed = os.path.exists(csv_path)
+    parent_dir = os.path.dirname(csv_path)
+    parent_existed = os.path.exists(parent_dir) if parent_dir else True
+    previous_csv_text: Optional[str] = None
+    if csv_existed and os.path.isfile(csv_path) and os.path.getsize(csv_path) <= _MAX_INLINE_BACKUP_BYTES:
+        try:
+            with open(csv_path, "r", encoding="utf-8") as f:
+                previous_csv_text = f.read()
+        except OSError:
+            previous_csv_text = None
+    return {
+        "output_path": csv_path,
+        "csv_existed": csv_existed,
+        "parent_existed": parent_existed,
+        "previous_csv_text": previous_csv_text,
+    }
+
+
 def _execute_rollback(snapshot: Dict[str, Any], dry_run: bool) -> Dict[str, Any]:
     action = snapshot["action"]
     before_state = snapshot.get("before_state")
@@ -887,11 +1101,59 @@ def _execute_rollback(snapshot: Dict[str, Any], dry_run: bool) -> Dict[str, Any]
             "dry_run": dry_run,
         }
 
+    if action == "mail2mail_batch":
+        created_targets = before_state.get("created_targets") or []
+        if not isinstance(created_targets, list):
+            raise ValueError("'created_targets' must be a list")
+        safe_targets = [_safe_cli_path(t, "created_targets[]") for t in created_targets]
+        if not dry_run:
+            for target_path in safe_targets:
+                if os.path.isdir(target_path):
+                    shutil.rmtree(target_path)
+                elif os.path.exists(target_path):
+                    os.remove(target_path)
+        return {
+            "status": "dry_run" if dry_run else "rolled_back",
+            "action": action,
+            "snapshot_id": snapshot.get("snapshot_id"),
+            "manifest_path": before_state.get("manifest_path") or snapshot.get("target"),
+            "removed_targets": len(safe_targets),
+            "dry_run": dry_run,
+        }
+
+    if action == "mail2mail_export_csv":
+        raw_csv = before_state.get("output_path") or snapshot.get("target")
+        norm_csv = _safe_cli_path(raw_csv, "output_path")
+        csv_existed = bool(before_state.get("csv_existed", False))
+        parent_existed = bool(before_state.get("parent_existed", True))
+        previous_csv_text = before_state.get("previous_csv_text")
+        if csv_existed and not isinstance(previous_csv_text, str):
+            raise ValueError("missing 'previous_csv_text' for pre-existing output_path")
+
+        if not dry_run:
+            if csv_existed:
+                with open(norm_csv, "w", encoding="utf-8") as f:
+                    f.write(previous_csv_text)
+            else:
+                if os.path.exists(norm_csv):
+                    os.remove(norm_csv)
+                parent_dir = os.path.dirname(norm_csv)
+                if not parent_existed and parent_dir and os.path.isdir(parent_dir) and not os.listdir(parent_dir):
+                    os.rmdir(parent_dir)
+
+        return {
+            "status": "dry_run" if dry_run else "rolled_back",
+            "action": action,
+            "snapshot_id": snapshot.get("snapshot_id"),
+            "output_path": norm_csv,
+            "dry_run": dry_run,
+        }
+
     raise ValueError(f"unsupported rollback action: {action}")
 
 
 def _is_mutating_call(name: str, args: Dict[str, Any]) -> bool:
-    if name in ("mail2mail_convert", "mail2mail_split"):
+    if name in ("mail2mail_convert", "mail2mail_split", "mail2mail_batch", "mail2mail_export_csv"):
         return True
     if name == "mail2mail_audit":
         out_csv = args.get("output_csv")
@@ -1089,6 +1351,25 @@ def handle_jsonrpc(
                         f"Remove split volumes created in '{pre['destination_dir']}'",
                         restorable=True,
                     )
+                elif name == "mail2mail_batch":
+                    pre = _capture_batch_prestate(args)
+                    res["rollback_snapshot"] = _build_rollback_snapshot(
+                        "mail2mail_batch",
+                        pre["manifest_path"],
+                        pre,
+                        f"Remove newly created batch targets from '{pre['manifest_path']}'",
+                        restorable=True,
+                    )
+                elif name == "mail2mail_export_csv":
+                    pre = _capture_export_csv_prestate(args)
+                    restorable = not pre["csv_existed"] or pre["previous_csv_text"] is not None
+                    res["rollback_snapshot"] = _build_rollback_snapshot(
+                        "mail2mail_export_csv",
+                        pre["output_path"],
+                        pre,
+                        f"Restore or remove exported CSV '{pre['output_path']}'",
+                        restorable=restorable,
+                    )
             elif name == "mail2mail_info":
                 res = get_system_info()
             elif name == "mail2mail_sniff":
@@ -1166,6 +1447,69 @@ def handle_jsonrpc(
                     pre["destination_dir"],
                     pre,
                     hint,
+                    restorable=restorable,
+                )
+            elif name == "mail2mail_validate":
+                res = run_validate(
+                    path=args["path"],
+                    expected_format=args.get("expected_format"),
+                    source_path=args.get("source_path"),
+                    strict=args.get("strict", False),
+                    include_deleted=args.get("include_deleted", False),
+                    max_issues=args.get("max_issues", 200),
+                )
+            elif name == "mail2mail_batch":
+                pre = _capture_batch_prestate(args)
+                res = run_batch(
+                    manifest_path=args["manifest_path"],
+                    dry_run=False,
+                    on_error=args.get("on_error"),
+                    concurrency=args.get("concurrency"),
+                    only_jobs=args.get("only_jobs"),
+                    skip_jobs=args.get("skip_jobs"),
+                    checkpoint=args.get("checkpoint"),
+                    resume=args.get("resume", False),
+                    report=args.get("report"),
+                    validate_after=args.get("validate_after"),
+                )
+                pre["created_targets"] = [
+                    t["target"]
+                    for t in pre["targets"]
+                    if not t["existed"] and os.path.exists(t["target"])
+                ]
+                restorable = len(pre["created_targets"]) > 0
+                res["rollback_snapshot"] = _build_rollback_snapshot(
+                    "mail2mail_batch",
+                    pre["manifest_path"],
+                    pre,
+                    f"Remove {len(pre['created_targets'])} newly created batch target(s)",
+                    restorable=restorable,
+                )
+            elif name == "mail2mail_export_csv":
+                pre = _capture_export_csv_prestate(args)
+                res = run_export_csv(
+                    kind=args["kind"],
+                    input_path=args["input_path"],
+                    output_path=args["output_path"],
+                    level=args.get("level"),
+                    event_type=args.get("event_type"),
+                    folder=args.get("folder"),
+                    method=args.get("method"),
+                    search=args.get("search"),
+                    since=args.get("since"),
+                    until=args.get("until"),
+                    include_raw_json=args.get("include_raw_json", False),
+                    status=args.get("status"),
+                    target_format=args.get("target_format"),
+                    include_options=args.get("include_options", False),
+                )
+                succeeded = res.get("status") == "success"
+                restorable = succeeded and (not pre["csv_existed"] or pre["previous_csv_text"] is not None)
+                res["rollback_snapshot"] = _build_rollback_snapshot(
+                    "mail2mail_export_csv",
+                    pre["output_path"],
+                    pre,
+                    f"Restore or remove exported CSV '{pre['output_path']}'",
                     restorable=restorable,
                 )
             else:

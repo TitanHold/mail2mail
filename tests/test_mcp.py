@@ -22,7 +22,7 @@ class TestMail2Mcp(unittest.TestCase):
     def test_tools_manifest_structure(self):
         tools = mail2mcp.get_tools_manifest()
         self.assertIsInstance(tools, list)
-        self.assertGreaterEqual(len(tools), 5)
+        self.assertGreaterEqual(len(tools), 8)
 
         tool_names = [t["name"] for t in tools]
         self.assertIn("mail2mail_info", tool_names)
@@ -30,6 +30,9 @@ class TestMail2Mcp(unittest.TestCase):
         self.assertIn("mail2mail_convert", tool_names)
         self.assertIn("mail2mail_audit", tool_names)
         self.assertIn("mail2mail_split", tool_names)
+        self.assertIn("mail2mail_validate", tool_names)
+        self.assertIn("mail2mail_batch", tool_names)
+        self.assertIn("mail2mail_export_csv", tool_names)
 
         for t in tools:
             self.assertIn("inputSchema", t)
@@ -40,8 +43,8 @@ class TestMail2Mcp(unittest.TestCase):
 
         ro_count = sum(1 for t in tools if t["annotations"]["readOnlyHint"] is True)
         mut_count = sum(1 for t in tools if t["annotations"]["readOnlyHint"] is False)
-        self.assertEqual(ro_count, 3)
-        self.assertEqual(mut_count, 2)
+        self.assertEqual(ro_count, 4)
+        self.assertEqual(mut_count, 4)
 
     def test_system_info(self):
         info = mail2mcp.get_system_info()
@@ -546,7 +549,7 @@ class TestMail2Mcp(unittest.TestCase):
             self.assertFalse(resps[1]["result"]["isError"])
             self.assertTrue(json.loads(resps[1]["result"]["content"][0]["text"])["dry_run"])
 
-    def test_initialize_advertises_guap_rollback_and_exact_5_tools(self):
+    def test_initialize_advertises_guap_rollback_and_exact_8_tools(self):
         init_resp = mail2mcp.handle_jsonrpc({
             "jsonrpc": "2.0",
             "id": 300,
@@ -555,7 +558,7 @@ class TestMail2Mcp(unittest.TestCase):
         })
         self.assertTrue(init_resp["result"]["capabilities"]["experimental"]["guapRollback"])
         tools = mail2mcp.get_tools_manifest()
-        self.assertEqual(len(tools), 5)
+        self.assertEqual(len(tools), 8)
 
     def test_schema_validation_precedence_and_bool_int_guards(self):
         # -32003 policy check MUST precede -32602 schema validation
@@ -932,6 +935,279 @@ class TestMail2Mcp(unittest.TestCase):
             )
             self.assertEqual(rb_split["result"]["structuredContent"]["status"], "rolled_back")
             self.assertFalse(os.path.exists(split_dir))
+
+    def test_handle_jsonrpc_validate_read_only_and_schema(self):
+        # mail2mail_validate is read-only and allowed under default ReadOnlyOnly policy
+        req = {
+            "jsonrpc": "2.0",
+            "id": 600,
+            "method": "tools/call",
+            "params": {
+                "name": "mail2mail_validate",
+                "arguments": {
+                    "path": self.sample_mbox,
+                    "expected_format": "mbox",
+                    "strict": False,
+                },
+            },
+        }
+        resp = mail2mcp.handle_jsonrpc(req)
+        self.assertIsNotNone(resp)
+        self.assertFalse(resp["result"]["isError"])
+        data = json.loads(resp["result"]["content"][0]["text"])
+        self.assertTrue(data["valid"])
+        self.assertEqual(data["detected_format"], "MBOX")
+        self.assertEqual(data["summary"]["total_messages"], 3)
+
+        # Schema validation rejects invalid expected_format enum and invalid max_issues
+        for bad_args in (
+            {},
+            {"path": self.sample_mbox, "expected_format": "not_a_format"},
+            {"path": self.sample_mbox, "max_issues": 0},
+            {"path": self.sample_mbox, "strict": "yes"},
+        ):
+            bad_resp = mail2mcp.handle_jsonrpc({
+                "jsonrpc": "2.0",
+                "id": 601,
+                "method": "tools/call",
+                "params": {"name": "mail2mail_validate", "arguments": bad_args},
+            })
+            self.assertEqual(bad_resp["error"]["code"], -32602)
+
+        # Post-conversion validate with source_path via MCP
+        with tempfile.TemporaryDirectory() as tmpdir:
+            eml_out = os.path.join(tmpdir, "eml_out")
+            conv_resp = mail2mcp.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 602,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "mail2mail_convert",
+                        "arguments": {
+                            "source": self.sample_mbox,
+                            "destination": eml_out,
+                            "target_format": "eml",
+                            "confirm_destructive": True,
+                        },
+                    },
+                },
+                allow_mutating=True,
+            )
+            self.assertFalse(conv_resp["result"]["isError"])
+
+            val_resp = mail2mcp.handle_jsonrpc({
+                "jsonrpc": "2.0",
+                "id": 603,
+                "method": "tools/call",
+                "params": {
+                    "name": "mail2mail_validate",
+                    "arguments": {
+                        "path": eml_out,
+                        "expected_format": "eml_tree",
+                        "source_path": self.sample_mbox,
+                    },
+                },
+            })
+            self.assertFalse(val_resp["result"]["isError"])
+            vdata = json.loads(val_resp["result"]["content"][0]["text"])
+            self.assertTrue(vdata["valid"])
+            self.assertTrue(vdata["reconciliation"]["passed"])
+            self.assertEqual(vdata["reconciliation"]["missing_count"], 0)
+
+    def test_handle_jsonrpc_batch_policy_and_rollback(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_eml = os.path.join(tmpdir, "batch_eml")
+            manifest_path = os.path.join(tmpdir, "batch.json")
+            with open(manifest_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "name": "MCP Batch Test",
+                        "jobs": [
+                            {
+                                "id": "j1",
+                                "source": self.sample_mbox,
+                                "target": out_eml,
+                                "target_format": "eml",
+                            }
+                        ],
+                    },
+                    f,
+                )
+
+            # Blocked under default ReadOnlyOnly policy
+            refused = mail2mcp.handle_jsonrpc({
+                "jsonrpc": "2.0",
+                "id": 700,
+                "method": "tools/call",
+                "params": {"name": "mail2mail_batch", "arguments": {"manifest_path": manifest_path}},
+            })
+            self.assertEqual(refused["error"]["code"], -32003)
+
+            # Dry-run allowed under DryRunOnly
+            dry = mail2mcp.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 701,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "mail2mail_batch",
+                        "arguments": {"manifest_path": manifest_path, "dry_run": True},
+                    },
+                },
+                dry_run_only=True,
+            )
+            self.assertFalse(dry["result"]["isError"])
+            self.assertFalse(os.path.exists(out_eml))
+
+            # Live execution under AllowMutating + confirm_destructive, then rollback
+            live = mail2mcp.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 702,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "mail2mail_batch",
+                        "arguments": {
+                            "manifest_path": manifest_path,
+                            "validate_after": True,
+                            "confirm_destructive": True,
+                        },
+                    },
+                },
+                allow_mutating=True,
+            )
+            self.assertFalse(live["result"]["isError"])
+            ldata = json.loads(live["result"]["content"][0]["text"])
+            self.assertEqual(ldata["status"], "success")
+            self.assertTrue(os.path.isdir(out_eml))
+            self.assertTrue(ldata["rollback_snapshot"]["restorable"])
+
+            rb = mail2mcp.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 703,
+                    "method": "guap/rollback",
+                    "params": {"snapshot": ldata["rollback_snapshot"], "confirm_destructive": True},
+                },
+                allow_mutating=True,
+            )
+            self.assertEqual(rb["result"]["structuredContent"]["status"], "rolled_back")
+            self.assertFalse(os.path.exists(out_eml))
+
+    def test_handle_jsonrpc_tools_call_export_csv_policy_dry_run_and_rollback(self):
+        sample_jmap = os.path.join(self.samples_dir, "jmap_logs", "fastmail_sync_with_errors.jsonl")
+        sample_batch = os.path.join(self.samples_dir, "batch", "sample_batch_queue_report.json")
+        if not (os.path.exists(sample_jmap) and os.path.exists(sample_batch)):
+            self.skipTest("Sample JMAP log or batch queue fixture not present")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            jmap_csv = os.path.join(tmpdir, "jmap_export.csv")
+            batch_csv = os.path.join(tmpdir, "batch_export.csv")
+
+            # Refused under default ReadOnlyOnly policy
+            refused = mail2mcp.handle_jsonrpc({
+                "jsonrpc": "2.0",
+                "id": 800,
+                "method": "tools/call",
+                "params": {
+                    "name": "mail2mail_export_csv",
+                    "arguments": {
+                        "kind": "jmap_log",
+                        "input_path": sample_jmap,
+                        "output_path": jmap_csv,
+                        "confirm_destructive": True,
+                    },
+                },
+            })
+            self.assertEqual(refused["error"]["code"], -32003)
+            self.assertFalse(os.path.exists(jmap_csv))
+
+            # Allowed with dry_run=True under DryRunOnly without writing file
+            dry = mail2mcp.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 801,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "mail2mail_export_csv",
+                        "arguments": {
+                            "kind": "jmap_log",
+                            "input_path": sample_jmap,
+                            "output_path": jmap_csv,
+                            "dry_run": True,
+                        },
+                    },
+                },
+                dry_run_only=True,
+            )
+            self.assertFalse(dry["result"]["isError"])
+            self.assertTrue(json.loads(dry["result"]["content"][0]["text"])["dry_run"])
+            self.assertFalse(os.path.exists(jmap_csv))
+
+            # Live JMAP log export under AllowMutating + confirm_destructive, then rollback
+            live_jmap = mail2mcp.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 802,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "mail2mail_export_csv",
+                        "arguments": {
+                            "kind": "jmap_log",
+                            "input_path": sample_jmap,
+                            "output_path": jmap_csv,
+                            "level": "ERROR",
+                            "confirm_destructive": True,
+                        },
+                    },
+                },
+                allow_mutating=True,
+            )
+            self.assertFalse(live_jmap["result"]["isError"])
+            jdata = json.loads(live_jmap["result"]["content"][0]["text"])
+            self.assertEqual(jdata["status"], "success")
+            self.assertGreater(jdata["rows_exported"], 0)
+            self.assertTrue(os.path.isfile(jmap_csv))
+            self.assertTrue(jdata["rollback_snapshot"]["restorable"])
+
+            rb = mail2mcp.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 803,
+                    "method": "guap/rollback",
+                    "params": {"snapshot": jdata["rollback_snapshot"], "confirm_destructive": True},
+                },
+                allow_mutating=True,
+            )
+            self.assertEqual(rb["result"]["structuredContent"]["status"], "rolled_back")
+            self.assertFalse(os.path.exists(jmap_csv))
+
+            # Live batch queue export with status filter
+            live_batch = mail2mcp.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 804,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "mail2mail_export_csv",
+                        "arguments": {
+                            "kind": "batch_queue",
+                            "input_path": sample_batch,
+                            "output_path": batch_csv,
+                            "status": "failed",
+                            "confirm_destructive": True,
+                        },
+                    },
+                },
+                allow_mutating=True,
+            )
+            self.assertFalse(live_batch["result"]["isError"])
+            bdata = json.loads(live_batch["result"]["content"][0]["text"])
+            self.assertEqual(bdata["status"], "success")
+            self.assertEqual(bdata["kind"], "batch_queue")
+            self.assertGreater(bdata["rows_exported"], 0)
+            self.assertTrue(os.path.isfile(batch_csv))
 
 
 if __name__ == "__main__":

@@ -34,18 +34,16 @@ from mail_formats import (
     safe_get_header,
     win_long_path,
 )
+from mail_progress import CliProgressTracker, estimate_workload, format_duration
 
 
-_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+from mail_io_utils import CSV_FORMULA_PREFIXES as _CSV_FORMULA_PREFIXES, csv_formula_safe_str
 
 
 def csv_safe_cell(value: Any) -> Any:
     """Neutralize spreadsheet formula-injection triggers in string CSV cells."""
-    if isinstance(value, str) and (
-        value.startswith(_CSV_FORMULA_PREFIXES)
-        or value.lstrip(" \t").startswith(("=", "+", "-", "@"))
-    ):
-        return f"'{value}"
+    if isinstance(value, str):
+        return csv_formula_safe_str(value, allow_plain_numbers=False)
     return value
 
 
@@ -105,12 +103,14 @@ class AuditLogger:
         log_file_path: Optional[str] = None,
         quiet: bool = False,
         verbose: bool = False,
+        append: bool = False,
     ):
         self.audit_log_path = audit_log_path
         self.error_log_path = error_log_path
         self.log_file_path = log_file_path
         self.quiet = quiet
         self.verbose = verbose
+        self.append = append
 
         self._audit_fh = None
         self._audit_csv_writer = None
@@ -126,7 +126,10 @@ class AuditLogger:
             p = os.path.abspath(self.audit_log_path)
             os.makedirs(os.path.dirname(win_long_path(p)), exist_ok=True)
             self._audit_is_jsonl = p.lower().endswith((".jsonl", ".json", ".ndjson"))
-            self._audit_fh = open(win_long_path(p), "w", encoding="utf-8", newline="" if not self._audit_is_jsonl else None)
+            lp = win_long_path(p)
+            existing_nonempty = self.append and os.path.isfile(lp) and os.path.getsize(lp) > 0
+            mode = "a" if existing_nonempty else "w"
+            self._audit_fh = open(lp, mode, encoding="utf-8", newline="" if not self._audit_is_jsonl else None)
             if not self._audit_is_jsonl:
                 fieldnames = [
                     "timestamp", "status", "source_file", "source_folder", "target_location",
@@ -134,12 +137,13 @@ class AuditLogger:
                     "attachment_count", "sha256", "notes"
                 ]
                 self._audit_csv_writer = csv.DictWriter(self._audit_fh, fieldnames=fieldnames)
-                self._audit_csv_writer.writeheader()
+                if not existing_nonempty:
+                    self._audit_csv_writer.writeheader()
 
         if self.error_log_path:
             p = os.path.abspath(self.error_log_path)
             os.makedirs(os.path.dirname(win_long_path(p)), exist_ok=True)
-            self._error_fh = open(win_long_path(p), "w", encoding="utf-8")
+            self._error_fh = open(win_long_path(p), "a" if self.append else "w", encoding="utf-8")
 
         if self.log_file_path:
             p = os.path.abspath(self.log_file_path)
@@ -333,7 +337,7 @@ class AuditLogger:
             lines.append(f"Status:                PAUSED / HALTED ({reason_str})")
             lines.append("Integrity:             SAFE -- All saved items committed to disk with zero data loss.")
         lines.extend([
-            f"Duration:              {elapsed:.1f}s ({elapsed / 60:.1f}m) | Speed: {rate:.1f} msg/s ({mb_rate:.2f} MB/s)",
+            f"Duration:              {format_duration(elapsed)} ({elapsed:.1f}s) | Speed: {rate:.1f} msg/s ({mb_rate:.2f} MB/s)",
             "-" * 70,
             "Message Reconciliation:",
             f"  Total Scanned:       {total_scanned:,}",
@@ -400,7 +404,7 @@ def compute_sha256(data: bytes) -> str:
 
 # ----------------------- Pre-Flight Dry-Run & Inventory -----------------------
 
-def perform_dry_run(src_path: str, max_attach_mb: float = 25.0) -> None:
+def perform_dry_run(src_path: str, max_attach_mb: float = 25.0, show_progress: bool = True) -> None:
     """
     Perform a non-destructive pre-flight audit of the source mail store.
     Inspects folder hierarchies, message counts, date distributions, and
@@ -428,78 +432,93 @@ def perform_dry_run(src_path: str, max_attach_mb: float = 25.0) -> None:
     oversized_attachments: List[Tuple[str, float, str, str]] = []  # (filename, size_mb, subject, folder)
     header_parser = email.parser.BytesHeaderParser()
 
-    for rec in iter_mail_records(src_path, include_deleted=True):
-        total_messages += 1
-        raw = rec.raw_bytes
-        sz = len(raw)
-        total_bytes += sz
+    workload = estimate_workload(src_path)
+    progress = CliProgressTracker(
+        label="dry-run",
+        unit="msg",
+        total=workload.total_items,
+        total_bytes=(workload.total_bytes if not workload.is_compressed else None),
+        enabled=show_progress,
+        update_every=1000,
+        operation_key="dry-run",
+    )
 
-        folder_name = os.sep.join(rec.folder_parts) if rec.folder_parts else "Root"
-        folders[folder_name] = folders.get(folder_name, 0) + 1
-        folder_bytes[folder_name] = folder_bytes.get(folder_name, 0) + sz
+    try:
+        for rec in iter_mail_records(src_path, include_deleted=True):
+            total_messages += 1
+            raw = rec.raw_bytes
+            sz = len(raw)
+            total_bytes += sz
 
-        is_read, is_flagged, _, _, is_deleted = extract_message_flags(rec.flags)
-        if is_deleted or rec.is_deleted:
-            total_deleted += 1
-        elif is_read:
-            total_read += 1
-        else:
-            total_unread += 1
+            folder_name = os.sep.join(rec.folder_parts) if rec.folder_parts else "Root"
+            folders[folder_name] = folders.get(folder_name, 0) + 1
+            folder_bytes[folder_name] = folder_bytes.get(folder_name, 0) + sz
 
-        if is_flagged:
-            total_flagged += 1
+            is_read, is_flagged, _, _, is_deleted = extract_message_flags(rec.flags)
+            if is_deleted or rec.is_deleted:
+                total_deleted += 1
+            elif is_read:
+                total_read += 1
+            else:
+                total_unread += 1
 
-        msg = header_parser.parsebytes(raw)
-        year, month = pick_year_month(msg)
-        years[year] = years.get(year, 0) + 1
+            if is_flagged:
+                total_flagged += 1
 
-        date_hdr = safe_get_header(msg, "Date", "").strip()
-        if date_hdr:
-            try:
-                dt = email.utils.parsedate_to_datetime(date_hdr)
-                if dt is not None:
-                    if dt.tzinfo is None:
-                        dt = dt.replace(tzinfo=timezone.utc)
-                    else:
-                        dt = dt.astimezone(timezone.utc)
-                    if earliest_val is None or dt < earliest_val:
-                        earliest_val = dt
-                        earliest_date = date_hdr
-                    if latest_val is None or dt > latest_val:
-                        latest_val = dt
-                        latest_date = date_hdr
-            except Exception:
-                pass
+            msg = header_parser.parsebytes(raw)
+            year, month = pick_year_month(msg)
+            years[year] = years.get(year, 0) + 1
 
-        # Check for large attachments (> max_attach_mb) if message is multipart
-        if b"attachment" in raw.lower() or b"boundary=" in raw.lower():
-            try:
-                full_msg = email.message_from_bytes(raw, policy=policy.default)
-                for part in full_msg.iter_attachments():
-                    try:
-                        payload = part.get_payload(decode=True)
-                        if payload and len(payload) > int(max_attach_mb * 1024 * 1024):
-                            att_mb = len(payload) / (1024 * 1024)
-                            fn = extract_attachment_filename(part) or "unnamed_attachment.bin"
-                            subj = safe_get_header(msg, "Subject", "(no subject)")
-                            oversized_attachments.append((fn, att_mb, subj, folder_name))
-                    except Exception:
-                        pass
-            except Exception:
-                pass
+            date_hdr = safe_get_header(msg, "Date", "").strip()
+            if date_hdr:
+                try:
+                    dt = email.utils.parsedate_to_datetime(date_hdr)
+                    if dt is not None:
+                        if dt.tzinfo is None:
+                            dt = dt.replace(tzinfo=timezone.utc)
+                        else:
+                            dt = dt.astimezone(timezone.utc)
+                        if earliest_val is None or dt < earliest_val:
+                            earliest_val = dt
+                            earliest_date = date_hdr
+                        if latest_val is None or dt > latest_val:
+                            latest_val = dt
+                            latest_date = date_hdr
+                except Exception:
+                    pass
 
-        if total_messages % 1000 == 0:
-            sys.stdout.write(f"\r  Scanned {total_messages:,} messages ({total_bytes / 1e6:.1f} MB)...")
-            sys.stdout.flush()
+            # Check for large attachments (> max_attach_mb) if message is multipart
+            if b"attachment" in raw.lower() or b"boundary=" in raw.lower():
+                try:
+                    full_msg = email.message_from_bytes(raw, policy=policy.default)
+                    for part in full_msg.iter_attachments():
+                        try:
+                            payload = part.get_payload(decode=True)
+                            if payload and len(payload) > int(max_attach_mb * 1024 * 1024):
+                                att_mb = len(payload) / (1024 * 1024)
+                                fn = extract_attachment_filename(part) or "unnamed_attachment.bin"
+                                subj = safe_get_header(msg, "Subject", "(no subject)")
+                                oversized_attachments.append((fn, att_mb, subj, folder_name))
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+
+            progress.update(delta=1, bytes_delta=sz, detail=f"folders: {len(folders):,}")
+    finally:
+        progress.finish(status="Done", detail=f"folders: {len(folders):,}")
 
     elapsed = max(time.time() - start_time, 1e-6)
-    print(f"\r  Scanned {total_messages:,} messages ({total_bytes / 1e6:.1f} MB) in {elapsed:.1f}s.")
+    scan_rate = total_messages / elapsed
+    scan_mb_rate = (total_bytes / (1024 * 1024)) / elapsed if total_bytes else 0.0
+    print(f"  Scanned {total_messages:,} messages ({total_bytes / 1e6:.1f} MB) in {format_duration(elapsed)}.")
 
     print("\n" + "=" * 70)
     print("                     PRE-FLIGHT AUDIT REPORT")
     print("=" * 70)
     print(f"Total Messages:          {total_messages:,}")
     print(f"Total Payload Size:      {total_bytes / (1024**3):.2f} GB ({total_bytes / (1024**2):.1f} MB)")
+    print(f"Scan Duration:           {format_duration(elapsed)} ({elapsed:.1f}s) | Speed: {scan_rate:.1f} msg/s ({scan_mb_rate:.2f} MB/s)")
     print(f"Status Breakdown:        {total_read:,} Read | {total_unread:,} Unread | {total_flagged:,} Flagged | {total_deleted:,} Deleted")
     print(f"Date Span:               {earliest_date or 'N/A'}  -->  {latest_date or 'N/A'}")
     print(f"Distinct Mail Folders:   {len(folders):,}")

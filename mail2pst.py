@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import functools
 import gc
+import html
 import mimetypes
 import os
 import shutil
@@ -35,7 +36,7 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from email import policy
-from email.parser import BytesParser
+from email.parser import BytesHeaderParser, BytesParser
 from email.utils import getaddresses, parsedate_to_datetime
 from typing import Dict, List, Optional, Set, Tuple
 
@@ -58,6 +59,7 @@ from mail_formats import (
     MSG_FLAG_READ,
     MSG_FLAG_REPLIED,
     WINDOWS_RESERVED_NAMES,
+    count_message_attachments,
     decode_imap_utf7,
     decode_mime_words,
     decode_modified_utf7,
@@ -73,6 +75,7 @@ from mail_formats import (
 )
 from mail_audit import AuditLogger, AuditRecord, compute_sha256, perform_dry_run
 from mail_filter import DateFilter, FolderFilter, MigrationState, parse_size_bytes
+from mail_progress import CliProgressTracker, ThroughputHistoryStore, estimate_workload
 from mail_shutdown import ShutdownController
 
 parse_message_flags = extract_message_flags
@@ -509,10 +512,18 @@ def handle_sender_info(mail_item, parsed_msg) -> None:
 
 
 @com_retry()
-def populate_mailitem(mail_item, parsed, msg_bytes: bytes, temp_dir: str, flags=None, out_dir: Optional[str] = None) -> None:
+def populate_mailitem(
+    mail_item,
+    parsed,
+    msg_bytes: bytes,
+    temp_dir: str,
+    flags=None,
+    out_dir: Optional[str] = None,
+    is_draft: bool = False,
+) -> int:
     """
     Populate an Outlook MailItem from a parsed email.message.Message and raw bytes,
-    then call mail_item.Save().
+    then call mail_item.Save(). Returns the number of attached files.
     """
     pa = mail_item.PropertyAccessor
 
@@ -553,7 +564,8 @@ def populate_mailitem(mail_item, parsed, msg_bytes: bytes, temp_dir: str, flags=
 
     if html_body is not None:
         if oversized_note:
-            html_body += f"<br><br><pre style='color:#b00;font-size:12px;'>{oversized_note.strip()}</pre>"
+            escaped_note = html.escape(oversized_note.strip())
+            html_body += f"<br><br><pre style='color:#b00;font-size:12px;'>{escaped_note}</pre>"
         mail_item.HTMLBody = html_body
     elif text_body is not None:
         mail_item.Body = text_body + oversized_note
@@ -563,7 +575,14 @@ def populate_mailitem(mail_item, parsed, msg_bytes: bytes, temp_dir: str, flags=
     # 3. Read / Flagged / Replied / Forwarded / Draft states
     if flags is None:
         flags = extract_message_flags(parsed)
-    is_read, is_flagged, is_replied, is_forwarded, is_draft = flags
+    if isinstance(flags, dict):
+        is_read = bool(flags.get("is_read", True))
+        is_flagged = bool(flags.get("is_flagged", False))
+        is_replied = bool(flags.get("is_replied", False))
+        is_forwarded = bool(flags.get("is_forwarded", False))
+        is_draft = bool(is_draft or flags.get("is_draft", False))
+    else:
+        is_read, is_flagged, is_replied, is_forwarded, _is_expunged = flags
 
     try:
         mail_item.UnRead = not is_read
@@ -636,6 +655,7 @@ def populate_mailitem(mail_item, parsed, msg_bytes: bytes, temp_dir: str, flags=
         set_prop(pa, PR_ICON_INDEX, 262)
 
     mail_item.Save()
+    return att_count
 
 
 @com_retry()
@@ -1031,6 +1051,10 @@ def build_arg_parser(prog: Optional[str] = None) -> argparse.ArgumentParser:
         action="store_true",
         help="Disable automatic Google Takeout X-Gmail-Labels folder hierarchy reconstruction",
     )
+    ap.add_argument("--progress-every", type=int, default=100, help="Log progress every N messages on non-TTY streams (0 = disabled)")
+    ap.add_argument("--no-progress", action="store_true", help="Disable live CLI progress bar and ETA output")
+    ap.add_argument("--eta-history", help="Path to JSON file storing historical throughput for predictive ETA")
+    ap.add_argument("--no-eta-history", action="store_true", help="Disable historical throughput lookup and persistence for predictive ETA")
     ap.add_argument("--audit-log", help="Path to write structured audit manifest (.csv or .jsonl)")
     ap.add_argument("--error-log", help="Path to write structured failure report (.jsonl)")
     ap.add_argument("--log-file", help="Path to write persistent operational log file")
@@ -1069,7 +1093,7 @@ def main(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> None:
         sys.exit(1)
 
     if args.dry_run:
-        perform_dry_run(src)
+        perform_dry_run(src, show_progress=(not args.quiet and not args.no_progress))
         return
 
     if not HAS_PYWIN32:
@@ -1118,12 +1142,21 @@ def main(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> None:
     folder_filter = FolderFilter(include_patterns=args.include_folders, exclude_patterns=args.exclude_folders)
     state = MigrationState(args.state_file) if args.state_file else None
 
+    resume_same_audit = bool(
+        args.resume is True
+        or (
+            isinstance(args.resume, str)
+            and args.audit_log
+            and os.path.abspath(args.resume) == os.path.abspath(args.audit_log)
+        )
+    )
     logger = AuditLogger(
         audit_log_path=args.audit_log,
         error_log_path=args.error_log,
         log_file_path=args.log_file,
         quiet=args.quiet,
         verbose=args.verbose,
+        append=resume_same_audit,
     )
 
     app, ns = ensure_outlook_with_logon()
@@ -1140,8 +1173,28 @@ def main(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> None:
     )
     router.set_total_bytes(total_bytes)
 
+    header_parser = BytesHeaderParser(policy=policy.default)
     parser = BytesParser(policy=policy.default)
-    start = time.perf_counter()
+    start_wall = time.time()
+    workload = estimate_workload(src)
+    history_store = ThroughputHistoryStore.default(
+        override_path=args.eta_history,
+        enabled=not args.no_eta_history,
+    )
+    progress = CliProgressTracker(
+        label="mail2pst",
+        unit="msg",
+        total=workload.total_items,
+        total_bytes=(total_bytes if total_bytes > 0 and not workload.is_compressed else None),
+        enabled=(not logger.quiet and not args.no_progress and args.progress_every != 0),
+        update_every=args.progress_every if args.progress_every and args.progress_every > 0 else 100,
+        operation_key="pst",
+        history_store=history_store,
+        use_history=not args.no_eta_history,
+        record_history=not args.no_eta_history,
+    )
+    if progress.enabled:
+        progress.render_initial_estimate(detail="starting...")
     processed = 0
     imported = 0
     skipped = 0
@@ -1175,10 +1228,22 @@ def main(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> None:
     shutdown = ShutdownController(tool_name="mail2pst", logger=logger)
     shutdown.install()
 
+    has_pending_progress = False
+    pending_progress_bytes = 0
+
     try:
         logger.info(f"Source: {src} | Estimated size: {total_bytes / 1e9:,.2f} GB")
         for rec in iter_mail_records(src, include_deleted=True, parse_gmail=not args.no_gmail_labels):
+            if has_pending_progress:
+                pst_short = os.path.basename(current_pst) if current_pst else "-"
+                progress.update(
+                    delta=1,
+                    bytes_delta=pending_progress_bytes,
+                    detail=f"imported: {imported:,} skipped: {skipped:,} | PST: {pst_short}",
+                )
+                has_pending_progress = False
             if shutdown.is_interrupted:
+                progress.clear_line()
                 if not logger.quiet:
                     sys.stdout.write(f"\n[!] Stopping PST import gracefully: {shutdown.interruption_reason}\n")
                     sys.stdout.flush()
@@ -1187,6 +1252,8 @@ def main(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> None:
 
             raw = rec.raw_bytes
             sz = len(raw)
+            pending_progress_bytes = sz
+            has_pending_progress = True
             processed += 1
             done_bytes += sz
             folder_display = os.sep.join(rec.folder_parts) if rec.folder_parts else "Root"
@@ -1214,9 +1281,9 @@ def main(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> None:
                 continue
 
             try:
-                msg = parser.parsebytes(raw)
+                msg = header_parser.parsebytes(raw)
             except Exception:
-                msg = parser.parsebytes(b"Subject: (no subject)\r\n\r\n")
+                msg = header_parser.parsebytes(b"Subject: (no subject)\r\n\r\n")
 
             mid = safe_get_header(msg, "Message-ID", "").strip()
             subj_val = safe_get_header(msg, "Subject", "(no subject)").strip()
@@ -1310,8 +1377,21 @@ def main(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> None:
                         seen_keys.add(f"mid:{mid}")
                         seen_keys.add(f"sha256:{sha}")
 
-            flags = extract_message_flags(msg)
-            if (rec.is_deleted or flags[4]) and not args.include_deleted:
+            hdr_flags = extract_message_flags(msg)
+            rec_flags = rec.flags if isinstance(rec.flags, dict) else {}
+            is_expunged = bool(rec.is_deleted or rec_flags.get("is_deleted") or hdr_flags[4])
+            merged_flags = (
+                bool(hdr_flags[0] and rec_flags.get("is_read", True)),
+                bool(hdr_flags[1] or rec_flags.get("is_flagged", False)),
+                bool(hdr_flags[2] or rec_flags.get("is_replied", False)),
+                bool(hdr_flags[3] or rec_flags.get("is_forwarded", False)),
+                is_expunged,
+            )
+            is_draft = bool(
+                rec_flags.get("is_draft", False)
+                or any(p.lower() == "drafts" for p in (rec.folder_parts or []))
+            )
+            if is_expunged and not args.include_deleted:
                 skipped += 1
                 skipped_deleted += 1
                 if logger and logger.audit_log_path:
@@ -1375,16 +1455,30 @@ def main(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> None:
                     except Exception:
                         pass
                 item = None
+                att_count = 0
                 if rec.native_msg_path and os.path.isfile(win_long_path(rec.native_msg_path)):
                     try:
                         item = import_native_msg_in_dest(ns, dest, rec.native_msg_path)
+                        att_count = count_message_attachments(raw)
                     except Exception:
                         item = None
 
                 if item is None:
+                    try:
+                        full_msg = parser.parsebytes(raw)
+                    except Exception:
+                        full_msg = msg
                     item = dest.Items.Add(0)
                     try:
-                        populate_mailitem(item, msg, raw, tmpdir, flags=flags, out_dir=args.out_dir)
+                        att_count = populate_mailitem(
+                            item,
+                            full_msg,
+                            raw,
+                            tmpdir,
+                            flags=merged_flags,
+                            out_dir=out_dir,
+                            is_draft=is_draft,
+                        )
                     except Exception as pop_err:
                         # Zero-Data-Loss Fallback Preservation:
                         # If complex MIME body/header formatting fails in Outlook COM, preserve the
@@ -1411,6 +1505,7 @@ def main(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> None:
                         with open(fallback_file, "wb") as f_fb:
                             f_fb.write(raw)
                         item.Attachments.Add(fallback_file, 1, 1, f"original_{processed}.eml")
+                        att_count = 1
                         pa_fb = item.PropertyAccessor
                         dt = extract_best_datetime(msg, fallback_timestamp=getattr(rec, "file_mtime", None))
                         if dt is not None:
@@ -1452,7 +1547,7 @@ def main(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> None:
                         sender=safe_get_header(msg, "From", ""),
                         recipients="; ".join(safe_get_all_headers(msg, "To")),
                         size_bytes=sz,
-                        attachment_count=0,
+                        attachment_count=att_count,
                         sha256=compute_sha256(raw) if logger.audit_log_path else "",
                     ))
 
@@ -1465,9 +1560,9 @@ def main(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> None:
                     )
             except Exception as e:
                 # Zero-Data-Loss Emergency Fallback: preserve unimported message to disk
-                unimported_dir = os.path.join(args.out_dir, "_unimported_messages")
                 try:
-                    os.makedirs(unimported_dir, exist_ok=True)
+                    unimported_dir = os.path.join(out_dir or ".", "_unimported_messages")
+                    os.makedirs(win_long_path(unimported_dir), exist_ok=True)
                     subj = sanitize_name(safe_get_header(msg, "Subject", "msg") or "msg", max_len=60)
                     fb_eml = os.path.join(unimported_dir, f"msg_{processed:06d}_{subj}.eml")
                     with open(win_long_path(fb_eml), "wb") as f_err:
@@ -1508,22 +1603,25 @@ def main(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> None:
                     del dest
                     gc.collect()
                     store, root, pst_path = router.flush_pst(pst_path)
+                    progress.clear_line()
                     logger.info(f"\n[FLUSH] Re-attached PST: {pst_path}")
                 except Exception as e:
+                    progress.clear_line()
                     logger.warn(f"Periodic flush failed: {e}")
 
-            if processed % 100 == 0:
-                pct = min(100.0, (done_bytes / max(total_bytes, 1)) * 100.0)
-                elapsed = time.perf_counter() - start
-                rate = done_bytes / max(elapsed, 1e-9)
-                eta = max(0.0, (total_bytes - done_bytes)) / max(rate, 1e-9)
-                h, m, s = int(eta // 3600), int(eta % 3600 // 60), int(eta % 60)
-                if not logger.quiet:
-                    sys.stdout.write(
-                        f"\rProcessed: {processed:,} ({pct:6.2f}%) | "
-                        f"ETA {h:02d}:{m:02d}:{s:02d} | PST: {current_pst}"
-                    )
-                    sys.stdout.flush()
+        if has_pending_progress:
+            pst_short = os.path.basename(current_pst) if current_pst else "-"
+            progress.update(
+                delta=1,
+                bytes_delta=pending_progress_bytes,
+                detail=f"imported: {imported:,} skipped: {skipped:,} | PST: {pst_short}",
+            )
+            has_pending_progress = False
+
+        progress.finish(
+            status="Paused" if shutdown.is_interrupted else "Done",
+            detail=f"imported: {imported:,} skipped: {skipped:,}",
+        )
 
         if processed == 0 and not shutdown.is_interrupted:
             print("No supported email messages found in source.", file=sys.stderr)
@@ -1533,7 +1631,7 @@ def main(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> None:
             logger.print_reconciliation_summary(
                 source=src,
                 target=single_pst_path or out_dir,
-                start_time=start,
+                start_time=start_wall,
                 total_scanned=processed,
                 exported=imported,
                 skipped_date=skipped_date,
@@ -1558,11 +1656,15 @@ def main(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> None:
 
     except KeyboardInterrupt:
         shutdown.request_stop("KeyboardInterrupt (Ctrl+C)")
+        progress.finish(
+            status="Paused",
+            detail=f"imported: {imported:,} skipped: {skipped:,}",
+        )
         if processed > 0:
             logger.print_reconciliation_summary(
                 source=src,
                 target=single_pst_path or out_dir,
-                start_time=start,
+                start_time=start_wall,
                 total_scanned=processed,
                 exported=imported,
                 skipped_date=skipped_date,

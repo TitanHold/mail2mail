@@ -37,11 +37,12 @@ import sys
 import time
 from datetime import datetime, timezone
 from email import policy
-from email.parser import BytesParser
+from email.parser import BytesHeaderParser, BytesParser
 from email.utils import getaddresses, parsedate_to_datetime
-from typing import Dict, IO, List, Optional, Tuple
+from typing import Dict, IO, List, Optional, Set, Tuple
 
 from mail_formats import (
+    count_message_attachments,
     extract_best_datetime,
     extract_message_flags,
     iter_mail_records,
@@ -54,6 +55,7 @@ from mail_formats import (
 )
 from mail_audit import AuditLogger, AuditRecord, compute_sha256, perform_dry_run
 from mail_filter import DateFilter, FolderFilter, MigrationState, parse_size_bytes
+from mail_progress import CliProgressTracker, ThroughputHistoryStore, estimate_workload
 from mail_shutdown import ShutdownController
 
 MBOXRD_BODY_FROM_RE = re.compile(rb"^(>*From )", re.MULTILINE)
@@ -336,13 +338,17 @@ def export_to_mbox(
     resume: Optional[Any] = None,
     parse_gmail: bool = True,
     shutdown: Optional[ShutdownController] = None,
+    progress_every: int = 250,
+    show_progress: bool = True,
+    eta_history_path: Optional[str] = None,
+    use_eta_history: bool = True,
 ) -> Tuple[int, int]:
     """
     Universal converter that streams any supported mailbox format via
     `mail_formats.iter_mail_records` and writes standard `mboxrd` file(s).
     Returns `(written_count, skipped_count)`.
     """
-    parser = BytesParser(policy=policy.default)
+    header_parser = BytesHeaderParser(policy=policy.default)
     pool = MboxWriterPool(max_gb=max_mbox_gb, overwrite=overwrite)
     controller = shutdown or ShutdownController.get_active()
     date_filter = DateFilter(since=since, until=until, start_year=start_year, end_year=end_year)
@@ -374,10 +380,39 @@ def export_to_mbox(
             logger.warn(f"Resume source manifest not found: {resume}")
 
     src_stem = os.path.splitext(os.path.basename(os.path.normpath(src_path)))[0] or "Inbox"
+    workload = estimate_workload(src_path)
+    progress_enabled = bool(show_progress and (not logger or not logger.quiet) and progress_every != 0)
+    history_store = ThroughputHistoryStore.default(
+        override_path=eta_history_path,
+        enabled=use_eta_history,
+    )
+    progress = CliProgressTracker(
+        label="mail2mbox",
+        unit="msg",
+        total=workload.total_items,
+        total_bytes=(workload.total_bytes if not workload.is_compressed else None),
+        enabled=progress_enabled,
+        update_every=progress_every if progress_every and progress_every > 0 else 250,
+        operation_key="mbox",
+        history_store=history_store,
+    )
+    if progress_enabled:
+        progress.render_initial_estimate(detail="starting...")
+
+    has_pending_progress = False
+    pending_progress_bytes = 0
 
     try:
         for idx, rec in enumerate(iter_mail_records(src_path, include_deleted=True, parse_gmail=parse_gmail), 1):
+            if has_pending_progress:
+                progress.update(
+                    delta=1,
+                    bytes_delta=pending_progress_bytes,
+                    detail=f"exported: {written:,} skipped: {skipped:,}",
+                )
+                has_pending_progress = False
             if controller and controller.is_interrupted:
+                progress.clear_line()
                 if logger:
                     logger.warn(f"Graceful stop initiated: {controller.interruption_reason}")
                 break
@@ -385,6 +420,9 @@ def export_to_mbox(
                 controller.check_pause()
 
             raw_bytes = rec.raw_bytes
+            raw_len = len(raw_bytes) if raw_bytes else 0
+            pending_progress_bytes = raw_len
+            has_pending_progress = True
             folder_display = os.sep.join(rec.folder_parts) if rec.folder_parts else "Root"
             if not raw_bytes:
                 skipped += 1
@@ -414,7 +452,7 @@ def export_to_mbox(
                 continue
 
             try:
-                msg = parser.parsebytes(raw_bytes)
+                msg = header_parser.parsebytes(raw_bytes)
             except Exception:
                 msg = email.message_from_bytes(b"Subject: (no subject)\r\n\r\n", policy=policy.default)
 
@@ -592,7 +630,7 @@ def export_to_mbox(
                         sender=safe_get_header(msg, "From", ""),
                         recipients="; ".join(safe_get_all_headers(msg, "To")),
                         size_bytes=len(entry_bytes),
-                        attachment_count=0,
+                        attachment_count=count_message_attachments(raw_bytes),
                         sha256=compute_sha256(raw_bytes) if logger.audit_log_path else "",
                     ))
 
@@ -609,10 +647,10 @@ def export_to_mbox(
                 # Zero-Data-Loss Emergency Fallback: preserve unwritten bytes to disk
                 fallback_base = target_path if not single_file_mode else os.path.dirname(target_path)
                 fb_dir = os.path.join(fallback_base or ".", "_unwritten_messages")
-                ensure_dir(fb_dir)
                 subj = sanitize_name(safe_get_header(msg, "Subject", "msg") or "msg", max_len=60)
                 fb_path = os.path.join(fb_dir, f"unwritten_{written + failed}_{subj}.eml")
                 try:
+                    os.makedirs(win_long_path(fb_dir), exist_ok=True)
                     with open(win_long_path(fb_path), "wb") as fb:
                         fb.write(raw_bytes)
                     if logger:
@@ -621,6 +659,7 @@ def export_to_mbox(
                     pass
 
                 if logger:
+                    progress.clear_line()
                     logger.error(f"Failed to write mbox entry to {dest_mbox}", exc=e)
                     logger.record_failure(
                         source_file=rec.source_name,
@@ -630,25 +669,28 @@ def export_to_mbox(
                         error_type=type(e).__name__,
                         error_details=str(e),
                     )
-
-            if written % 250 == 0:
-                if logger and not logger.quiet:
-                    sys.stdout.write(f"\rExported {written:,} messages (skipped {skipped:,})...")
-                    sys.stdout.flush()
-                elif not logger:
-                    print(f"\rExported {written:,} messages (skipped {skipped:,})...", end="", flush=True)
     except KeyboardInterrupt:
         if controller:
             controller.request_stop("KeyboardInterrupt (Ctrl+C)")
         elif logger:
+            progress.clear_line()
             logger.warn("Interrupted by user (Ctrl+C)")
     finally:
+        if has_pending_progress:
+            progress.update(
+                delta=1,
+                bytes_delta=pending_progress_bytes,
+                detail=f"exported: {written:,} skipped: {skipped:,}",
+            )
+            has_pending_progress = False
+        is_halted_now = bool(controller and controller.is_interrupted)
+        progress.finish(
+            status="Paused" if is_halted_now else "Done",
+            detail=f"exported: {written:,} skipped: {skipped:,}",
+        )
         pool.close_all()
         if state:
             state.close()
-
-    if written >= 250 and (not logger or not logger.quiet):
-        print()
 
     is_halted = bool(controller and controller.is_interrupted)
     if logger:
@@ -734,6 +776,10 @@ def build_arg_parser(prog: Optional[str] = None) -> argparse.ArgumentParser:
         action="store_true",
         help="Disable automatic Google Takeout X-Gmail-Labels folder hierarchy reconstruction",
     )
+    ap.add_argument("--progress-every", type=int, default=250, help="Log progress every N messages on non-TTY streams (0 = disabled)")
+    ap.add_argument("--no-progress", action="store_true", help="Disable live CLI progress bar and ETA output")
+    ap.add_argument("--eta-history", dest="eta_history", default=None, help="Path to JSON file storing historical throughput for predictive ETA")
+    ap.add_argument("--no-eta-history", action="store_true", help="Disable loading/saving historical transfer throughput for predictive ETA")
     ap.add_argument("--audit-log", help="Path to write structured audit manifest (.csv or .jsonl)")
     ap.add_argument("--error-log", help="Path to write structured failure report (.jsonl)")
     ap.add_argument("--log-file", help="Path to write persistent operational log file")
@@ -773,7 +819,7 @@ def main(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> None:
         sys.exit(1)
 
     if args.dry_run:
-        perform_dry_run(src)
+        perform_dry_run(src, show_progress=(not args.quiet and not args.no_progress))
         return
 
     target = args.out_file or args.out_dir or args.out_pos
@@ -803,12 +849,21 @@ def main(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> None:
     if args.split_size:
         max_mbox_gb = parse_size_bytes(args.split_size) / (1024**3)
 
+    resume_same_audit = bool(
+        args.resume is True
+        or (
+            isinstance(args.resume, str)
+            and args.audit_log
+            and os.path.abspath(args.resume) == os.path.abspath(args.audit_log)
+        )
+    )
     logger = AuditLogger(
         audit_log_path=args.audit_log,
         error_log_path=args.error_log,
         log_file_path=args.log_file,
         quiet=args.quiet,
         verbose=args.verbose,
+        append=resume_same_audit,
     )
 
     with ShutdownController(tool_name="mail2mbox", logger=logger) as shutdown:
@@ -836,6 +891,10 @@ def main(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> None:
                 resume=args.resume,
                 parse_gmail=not args.no_gmail_labels,
                 shutdown=shutdown,
+                progress_every=args.progress_every,
+                show_progress=(not args.quiet and not args.no_progress),
+                eta_history_path=args.eta_history,
+                use_eta_history=(not args.no_eta_history),
             )
             if shutdown.is_interrupted:
                 sys.exit(130)

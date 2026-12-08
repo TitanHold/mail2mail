@@ -57,7 +57,6 @@ EML_EXCLUSIVE_FLAGS = {
     "--max-dir-bytes",
     "--max-dir-size",
     "--sanitize-filenames",
-    "--progress-every",
 }
 
 FLAGS_WITH_VALUE = {
@@ -93,6 +92,7 @@ FLAGS_WITH_VALUE = {
     "--max-per-dir",
     "--max-dir-bytes",
     "--progress-every",
+    "--eta-history",
     "--audit-log",
     "--error-log",
     "--log-file",
@@ -101,31 +101,44 @@ FLAGS_WITH_VALUE = {
 
 def _print_top_help() -> None:
     print(
-        "usage: mail2mail {eml,mbox,pst,jmap,mcp,pick} [options] ...\n"
+        "usage: mail2mail {eml,mbox,pst,jmap,batch,validate,inspect,doctor,mcp,pick} [options] ...\n"
         "   or: mail2mail <src> <dest.pst | dest.mbox[.gz] | out_dir> [--to {eml,mbox,pst}] [options]\n\n"
         "mail2mail — Universal Email & Mailbox Converter (MBOX, Thunderbird ImapMail/Mail,\n"
         "Maildir/Maildir++, Apple Mail .emlx/.mbox, Outlook .msg/.olm/.pst, MH, MMDF, Babyl,\n"
         "EML, JMAP RFC 8620/8621, and .gz/.bz2/.xz/.zip/.tar* archives <-> EML, MBOX, or Outlook PST).\n\n"
         "Commands:\n"
-        "  eml  (or mail2eml)    Convert any supported mail source into .eml files (No Outlook required)\n"
-        "  mbox (or mail2mbox)   Convert any supported mail source into .mbox / .mbox.gz files\n"
-        "  pst  (or mail2pst)    Convert/import any supported mail source into Outlook .pst file(s)\n"
-        "  jmap (or mail2jmap)   Ingest live Fastmail or RFC 8620/8621 JMAP servers into PST, MBOX, or EML\n"
-        "  mcp  (or mail2mcp)    Run Model Context Protocol (MCP) JSON-RPC stdio server for AI agents\n"
-        "  pick (or --pick)      Launch native host OS file/folder pickers interactively\n\n"
-        "Run `mail2mail eml --help`, `mail2mail mbox --help`, `mail2mail pst --help`, or `mail2mail jmap --help` for full options."
+        "  eml      (or mail2eml)            Convert any supported mail source into .eml files (No Outlook required)\n"
+        "  mbox     (or mail2mbox)           Convert any supported mail source into .mbox / .mbox.gz files\n"
+        "  pst      (or mail2pst)            Convert/import any supported mail source into Outlook .pst file(s)\n"
+        "  jmap     (or mail2jmap)           Ingest live Fastmail or RFC 8620/8621 JMAP servers (or `jmap export` logs to CSV)\n"
+        "  batch    (or mail2batch)          Run queued JSON batch conversions (`batch init` / `batch export`)\n"
+        "  validate (or mail2mail_validate)  Validate generated mailbox files against original format specifications\n"
+        "  inspect                           Detect local mailbox format, size, and recommended CLI commands\n"
+        "  doctor                            Check local Python runtime, Outlook COM, file picker, and ETA history\n"
+        "  mcp      (or mail2mcp)            Run Model Context Protocol (MCP) JSON-RPC stdio server for AI agents\n"
+        "  pick     (or --pick)              Launch native host OS file/folder pickers interactively\n\n"
+        "Options:\n"
+        "  -V, --version                     Show mail2mail version and exit\n"
+        "  -h, --help                        Show this help message and exit\n\n"
+        "Run `mail2mail <command> --help` for full subcommand options."
     )
 
 
 def _infer_mode(argv: List[str]) -> Tuple[str, List[str]]:
     """
-    Determine whether argv targets 'eml', 'mbox', 'pst', or 'jmap' and strip any explicit
-    subcommand ('eml'/'mbox'/'pst'/'jmap') or '--to {eml,mbox,pst}' flag.
+    Determine which subcommand or conversion mode argv targets and strip any explicit
+    subcommand or '--to {eml,mbox,pst}' flag.
     """
     if not argv or argv[0] in ("-h", "--help"):
         return "help", argv
 
     first = argv[0].lower()
+    if argv[0] in ("-V", "--version") or first == "version":
+        return "version", argv[1:]
+    if first in ("inspect", "sniff", "info"):
+        return "inspect", argv[1:]
+    if first in ("doctor", "diag", "diagnose"):
+        return "doctor", argv[1:]
     if first in ("pick", "to-pick", "browse", "--pick", "--browse"):
         return "pick", argv[1:]
     if first in ("eml", "to-eml", "mail2eml"):
@@ -138,6 +151,10 @@ def _infer_mode(argv: List[str]) -> Tuple[str, List[str]]:
         return "jmap", argv[1:]
     if first in ("mcp", "mail2mcp"):
         return "mcp", argv[1:]
+    if first in ("validate", "mail2mail_validate", "mail2validate"):
+        return "validate", argv[1:]
+    if first in ("batch", "mail2batch", "mail2mail_batch"):
+        return "batch", argv[1:]
 
     # Check for explicit --to {eml,mbox,pst}
     cleaned: List[str] = []
@@ -206,6 +223,26 @@ def _infer_mode(argv: List[str]) -> Tuple[str, List[str]]:
     return "eml", cleaned
 
 
+def _confirm_optional_dry_run(runner, base_args: List[str], extra_args: List[str], prog: str) -> None:
+    if "--dry-run" in extra_args:
+        runner(base_args + extra_args, prog=prog)
+        return
+    try:
+        preview = input("Run --dry-run preview first? [y/N]: ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return
+    if preview in ("y", "yes"):
+        runner(base_args + ["--dry-run"] + extra_args, prog=prog)
+        try:
+            proceed = input("Proceed with live conversion? [y/N]: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return
+        if proceed not in ("y", "yes"):
+            print("Cancelled after dry-run preview.")
+            return
+    runner(base_args + extra_args, prog=prog)
+
+
 def _run_interactive_pick(argv: List[str]) -> None:
     import file_picker
 
@@ -216,16 +253,24 @@ def _run_interactive_pick(argv: List[str]) -> None:
         return
     print(f"Selected source: {src}")
 
-    print("\nChoose conversion destination format:")
-    print("  [1] Microsoft Outlook PST (.pst)")
-    print("  [2] Standard MBOX (.mbox)")
-    print("  [3] EML Directory Hierarchy (.eml)")
+    print("\nChoose action or destination format:")
+    print("  [1] Convert to Microsoft Outlook PST (.pst)")
+    print("  [2] Convert to Standard MBOX (.mbox)")
+    print("  [3] Convert to EML Directory Hierarchy (.eml)")
+    print("  [4] Inspect Mailbox Format (read-only)")
+    print("  [5] Validate Mailbox Archive (read-only)")
     try:
-        fmt_choice = input("Choice [1/2/3] (default: 1): ").strip()
+        fmt_choice = input("Choice [1/2/3/4/5] (default: 1): ").strip()
     except (EOFError, KeyboardInterrupt):
         return
 
-    if fmt_choice == "2":
+    if fmt_choice == "4":
+        import mail_inspect
+        mail_inspect.run_inspect_cli([src] + argv, prog="mail2mail inspect")
+    elif fmt_choice == "5":
+        import mail_validate
+        mail_validate.main([src] + argv, prog="mail2mail validate")
+    elif fmt_choice == "2":
         dest = file_picker.pick_save_file(
             title="Select Destination MBOX File", default_ext=".mbox", initialfile="output.mbox"
         )
@@ -233,14 +278,14 @@ def _run_interactive_pick(argv: List[str]) -> None:
             print("Cancelled: No destination selected.", file=sys.stderr)
             return
         import mail2mbox
-        mail2mbox.main([src, dest] + argv, prog="mail2mail mbox")
+        _confirm_optional_dry_run(mail2mbox.main, [src, dest], argv, prog="mail2mail mbox")
     elif fmt_choice == "3":
         dest = file_picker.pick_folder(title="Select Destination EML Directory")
         if not dest:
             print("Cancelled: No destination selected.", file=sys.stderr)
             return
         import mail2eml
-        mail2eml.main([src, dest] + argv, prog="mail2mail eml")
+        _confirm_optional_dry_run(mail2eml.main, [src, dest], argv, prog="mail2mail eml")
     else:
         dest = file_picker.pick_save_file(
             title="Select Destination Outlook PST File", default_ext=".pst", initialfile="output.pst"
@@ -249,7 +294,7 @@ def _run_interactive_pick(argv: List[str]) -> None:
             print("Cancelled: No destination selected.", file=sys.stderr)
             return
         import mail2pst
-        mail2pst.main([src, dest] + argv, prog="mail2mail pst")
+        _confirm_optional_dry_run(mail2pst.main, [src, dest], argv, prog="mail2mail pst")
 
 
 def main(argv: Optional[List[str]] = None) -> None:
@@ -267,8 +312,19 @@ def main(argv: Optional[List[str]] = None) -> None:
         _print_top_help()
         return
 
+    if mode == "version":
+        import mail_inspect
+        print(f"mail2mail {mail_inspect.MAIL2MAIL_VERSION}")
+        return
+
     try:
-        if mode == "pick":
+        if mode == "inspect":
+            import mail_inspect
+            mail_inspect.run_inspect_cli(forwarded, prog="mail2mail inspect")
+        elif mode == "doctor":
+            import mail_inspect
+            mail_inspect.run_doctor_cli(forwarded, prog="mail2mail doctor")
+        elif mode == "pick":
             _run_interactive_pick(forwarded)
         elif mode == "pst":
             import mail2pst
@@ -278,10 +334,16 @@ def main(argv: Optional[List[str]] = None) -> None:
             mail2mbox.main(forwarded, prog="mail2mail mbox")
         elif mode == "jmap":
             import mail2jmap
-            mail2jmap.main(forwarded)
+            mail2jmap.main(forwarded, prog="mail2mail jmap")
         elif mode == "mcp":
             import mail2mcp
             mail2mcp.main(forwarded)
+        elif mode == "validate":
+            import mail_validate
+            mail_validate.main(forwarded, prog="mail2mail validate")
+        elif mode == "batch":
+            import mail_batch
+            mail_batch.main(forwarded, prog="mail2mail batch")
         else:
             mail2eml.main(forwarded, prog="mail2mail eml")
     except KeyboardInterrupt:

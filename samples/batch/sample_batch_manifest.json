@@ -1,0 +1,38 @@
+{
+  "version": "1.0",
+  "name": "Sample Multi-Format Batch Migration Queue",
+  "base_dir": "../..",
+  "on_error": "continue",
+  "concurrency": 2,
+  "validate_after": true,
+  "defaults": {
+    "dedup": "auto",
+    "include_deleted": false
+  },
+  "jobs": [
+    {
+      "id": "mbox-to-eml",
+      "name": "Export Sample MBOX to EML Tree",
+      "source": "samples/mbox/sample_mailbox.mbox",
+      "target": "batch_out/mbox_eml",
+      "target_format": "eml",
+      "layout": "month",
+      "naming": "subject"
+    },
+    {
+      "id": "eml-thread-to-mbox-gz",
+      "name": "Archive EML Thread into Compressed MBOX",
+      "source": "samples/eml/thread",
+      "target": "batch_out/thread_archive.mbox.gz",
+      "target_format": "mbox"
+    },
+    {
+      "id": "jmap-to-eml",
+      "name": "Convert JMAP JSON Export to EML Directory",
+      "source": "samples/jmap/sample_jmap_export.json",
+      "target": "batch_out/jmap_eml",
+      "target_format": "eml",
+      "layout": "folder"
+    }
+  ]
+}

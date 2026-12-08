@@ -23,6 +23,7 @@ import json
 import os
 import re
 import sqlite3
+import sys
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 
@@ -58,9 +59,19 @@ def parse_size_bytes(val: Any, default_unit: str = "GB") -> int:
     m = _SIZE_UNIT_RE.match(s)
     if not m:
         try:
-            return int(float(s) * (1024**3))
+            parsed_num = float(s)
         except ValueError:
             raise ValueError(f"Invalid size specification: '{val}'")
+        if parsed_num <= 0:
+            return 0
+        unit = default_unit.upper()
+        if unit in ("GB", "G", "GIB"):
+            return int(parsed_num * (1024**3))
+        if unit in ("MB", "M", "MIB"):
+            return int(parsed_num * (1024**2))
+        if unit in ("KB", "K", "KIB"):
+            return int(parsed_num * 1024)
+        return int(parsed_num)
 
     num_str, unit_str = m.groups()
     num = float(num_str)
@@ -460,21 +471,21 @@ class MigrationState:
                     self._pending_records,
                 )
                 self._db.commit()
-            except Exception:
-                pass
-            self._pending_records.clear()
+                self._pending_records.clear()
+            except Exception as exc:
+                sys.stderr.write(f"[WARN] MigrationState SQLite flush failed (retaining {len(self._pending_records)} pending records): {exc}\n")
         elif self._is_json and self.state_path:
             try:
                 self._json_data["timestamp"] = datetime.now(timezone.utc).isoformat()
                 with open(self.state_path, "w", encoding="utf-8") as f:
                     json.dump(self._json_data, f, indent=2)
-            except Exception:
-                pass
+            except Exception as exc:
+                sys.stderr.write(f"[WARN] MigrationState JSON flush failed: {exc}\n")
         elif self._is_jsonl and self._jsonl_fh:
             try:
                 self._jsonl_fh.flush()
-            except Exception:
-                pass
+            except Exception as exc:
+                sys.stderr.write(f"[WARN] MigrationState JSONL flush failed: {exc}\n")
 
     def close(self) -> None:
         """Flush and close database / stream handles."""

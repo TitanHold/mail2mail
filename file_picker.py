@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
 import subprocess
 import sys
 from typing import List, Optional, Tuple, Union
@@ -278,6 +279,186 @@ if ($res -eq [System.Windows.Forms.DialogResult]::OK) {{
         return None
 
 
+def _applescript_escape(s: str) -> str:
+    """Escape a string for double-quoted AppleScript literals."""
+    return s.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _macos_pick_open_file(
+    title: str,
+    multiple: bool = False,
+    initialdir: Optional[str] = None,
+) -> Optional[Union[str, List[str]]]:
+    """Fallback macOS open file dialog via osascript."""
+    if not shutil.which("osascript"):
+        return None
+    loc = ""
+    if initialdir and os.path.exists(initialdir):
+        loc = f' default location POSIX file "{_applescript_escape(os.path.abspath(initialdir))}"'
+    if multiple:
+        script = (
+            f'set chosen to choose file with prompt "{_applescript_escape(title)}"{loc} with multiple selections allowed\n'
+            'set outLines to {}\n'
+            'repeat with f in chosen\n'
+            '  set end of outLines to POSIX path of f\n'
+            'end repeat\n'
+            'set AppleScript\'s text item delimiters to linefeed\n'
+            'return outLines as text'
+        )
+    else:
+        script = f'POSIX path of (choose file with prompt "{_applescript_escape(title)}"{loc})'
+    try:
+        res = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, check=False)
+        if res.returncode != 0:
+            return None
+        lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+        if not lines:
+            return None
+        return lines if multiple else lines[0]
+    except Exception:
+        return None
+
+
+def _macos_pick_folder(title: str, initialdir: Optional[str] = None) -> Optional[str]:
+    """Fallback macOS folder dialog via osascript."""
+    if not shutil.which("osascript"):
+        return None
+    loc = ""
+    if initialdir and os.path.exists(initialdir):
+        loc = f' default location POSIX file "{_applescript_escape(os.path.abspath(initialdir))}"'
+    script = f'POSIX path of (choose folder with prompt "{_applescript_escape(title)}"{loc})'
+    try:
+        res = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, check=False)
+        out = res.stdout.strip()
+        return out if res.returncode == 0 and out else None
+    except Exception:
+        return None
+
+
+def _macos_pick_save_file(
+    title: str,
+    initialfile: str = "archive.pst",
+    initialdir: Optional[str] = None,
+) -> Optional[str]:
+    """Fallback macOS save file dialog via osascript."""
+    if not shutil.which("osascript"):
+        return None
+    loc = ""
+    if initialdir and os.path.exists(initialdir):
+        loc = f' default location POSIX file "{_applescript_escape(os.path.abspath(initialdir))}"'
+    script = (
+        f'POSIX path of (choose file name with prompt "{_applescript_escape(title)}" '
+        f'default name "{_applescript_escape(initialfile)}"{loc})'
+    )
+    try:
+        res = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, check=False)
+        out = res.stdout.strip()
+        return out if res.returncode == 0 and out else None
+    except Exception:
+        return None
+
+
+def _linux_pick_open_file(
+    title: str,
+    multiple: bool = False,
+    initialdir: Optional[str] = None,
+) -> Optional[Union[str, List[str]]]:
+    """Fallback Linux open file dialog via zenity or kdialog."""
+    zenity = shutil.which("zenity")
+    if zenity:
+        cmd = [zenity, "--file-selection", f"--title={title}"]
+        if multiple:
+            cmd.extend(["--multiple", "--separator=\n"])
+        if initialdir and os.path.exists(initialdir):
+            cmd.append(f"--filename={os.path.abspath(initialdir).rstrip('/')}/")
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if res.returncode != 0:
+                return None
+            lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+            if not lines:
+                return None
+            return lines if multiple else lines[0]
+        except Exception:
+            return None
+
+    kdialog = shutil.which("kdialog")
+    if kdialog:
+        cmd = [kdialog, "--title", title, "--getopenfilename"]
+        if multiple:
+            cmd.extend(["--multiple", "--separate-output"])
+        if initialdir and os.path.exists(initialdir):
+            cmd.append(os.path.abspath(initialdir))
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if res.returncode != 0:
+                return None
+            lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+            if not lines:
+                return None
+            return lines if multiple else lines[0]
+        except Exception:
+            return None
+    return None
+
+
+def _linux_pick_folder(title: str, initialdir: Optional[str] = None) -> Optional[str]:
+    """Fallback Linux directory dialog via zenity or kdialog."""
+    zenity = shutil.which("zenity")
+    if zenity:
+        cmd = [zenity, "--file-selection", "--directory", f"--title={title}"]
+        if initialdir and os.path.exists(initialdir):
+            cmd.append(f"--filename={os.path.abspath(initialdir).rstrip('/')}/")
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            out = res.stdout.strip()
+            return out if res.returncode == 0 and out else None
+        except Exception:
+            return None
+
+    kdialog = shutil.which("kdialog")
+    if kdialog:
+        cmd = [kdialog, "--title", title, "--getexistingdirectory"]
+        if initialdir and os.path.exists(initialdir):
+            cmd.append(os.path.abspath(initialdir))
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            out = res.stdout.strip()
+            return out if res.returncode == 0 and out else None
+        except Exception:
+            return None
+    return None
+
+
+def _linux_pick_save_file(
+    title: str,
+    initialfile: str = "archive.pst",
+    initialdir: Optional[str] = None,
+) -> Optional[str]:
+    """Fallback Linux save file dialog via zenity or kdialog."""
+    start_path = os.path.join(os.path.abspath(initialdir), initialfile) if initialdir and os.path.exists(initialdir) else initialfile
+    zenity = shutil.which("zenity")
+    if zenity:
+        cmd = [zenity, "--file-selection", "--save", "--confirm-overwrite", f"--title={title}", f"--filename={start_path}"]
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            out = res.stdout.strip()
+            return out if res.returncode == 0 and out else None
+        except Exception:
+            return None
+
+    kdialog = shutil.which("kdialog")
+    if kdialog:
+        cmd = [kdialog, "--title", title, "--getsavefilename", start_path]
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            out = res.stdout.strip()
+            return out if res.returncode == 0 and out else None
+        except Exception:
+            return None
+    return None
+
+
 def pick_open_file(
     title: str = "Select Mailbox Archive File",
     filetypes: Optional[List[Tuple[str, str]]] = None,
@@ -297,13 +478,16 @@ def pick_open_file(
         except Exception:
             pass
 
-    # Windows PowerShell fallback
-    if sys.platform == "win32" and not _is_headless():
-        filter_parts = []
-        for desc, exts in filetypes:
-            filter_parts.append(f"{desc}|{exts}")
-        filter_spec = "|".join(filter_parts)
-        res = _powershell_pick_file(title=title, filter_spec=filter_spec, initialdir=initialdir, multiple=multiple)
+    if not _is_headless():
+        res: Optional[Union[str, List[str]]] = None
+        if sys.platform == "win32":
+            filter_parts = [f"{desc}|{exts}" for desc, exts in filetypes]
+            filter_spec = "|".join(filter_parts)
+            res = _powershell_pick_file(title=title, filter_spec=filter_spec, initialdir=initialdir, multiple=multiple)
+        elif sys.platform == "darwin":
+            res = _macos_pick_open_file(title=title, multiple=multiple, initialdir=initialdir)
+        elif sys.platform.startswith("linux"):
+            res = _linux_pick_open_file(title=title, multiple=multiple, initialdir=initialdir)
         if res:
             if isinstance(res, list):
                 return [os.path.normpath(p) for p in res]
@@ -326,8 +510,14 @@ def pick_folder(
         except Exception:
             pass
 
-    if sys.platform == "win32" and not _is_headless():
-        res = _powershell_pick_folder(title=title, initialdir=initialdir)
+    if not _is_headless():
+        res: Optional[str] = None
+        if sys.platform == "win32":
+            res = _powershell_pick_folder(title=title, initialdir=initialdir)
+        elif sys.platform == "darwin":
+            res = _macos_pick_folder(title=title, initialdir=initialdir)
+        elif sys.platform.startswith("linux"):
+            res = _linux_pick_folder(title=title, initialdir=initialdir)
         if res:
             return os.path.normpath(res)
 
@@ -367,18 +557,22 @@ def pick_save_file(
         except Exception:
             pass
 
-    if sys.platform == "win32" and not _is_headless():
-        filter_parts = []
-        for desc, exts in filetypes:
-            filter_parts.append(f"{desc}|{exts}")
-        filter_spec = "|".join(filter_parts)
-        res = _powershell_save_file(
-            title=title,
-            default_ext=default_ext,
-            filter_spec=filter_spec,
-            initialfile=initialfile,
-            initialdir=initialdir,
-        )
+    if not _is_headless():
+        res: Optional[str] = None
+        if sys.platform == "win32":
+            filter_parts = [f"{desc}|{exts}" for desc, exts in filetypes]
+            filter_spec = "|".join(filter_parts)
+            res = _powershell_save_file(
+                title=title,
+                default_ext=default_ext,
+                filter_spec=filter_spec,
+                initialfile=initialfile,
+                initialdir=initialdir,
+            )
+        elif sys.platform == "darwin":
+            res = _macos_pick_save_file(title=title, initialfile=initialfile, initialdir=initialdir)
+        elif sys.platform.startswith("linux"):
+            res = _linux_pick_save_file(title=title, initialfile=initialfile, initialdir=initialdir)
         if res:
             return os.path.normpath(res)
 

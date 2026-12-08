@@ -1,7 +1,7 @@
 {
   "name": "mail2mail",
   "version": "2.3.0",
-  "description": "Universal Python 3.9+ email and mailbox migration toolkit (MBOX, Maildir, EML, EMLX, MSG, OLM, PST, MH, MMDF, Babyl, JMAP RFC 8620/8621, native OS file pickers, and 5-tool MCP server).",
+  "description": "Universal Python 3.9+ email and mailbox migration toolkit (MBOX, Maildir, EML, EMLX, MSG, OLM, PST, MH, MMDF, Babyl, JMAP RFC 8620/8621, native OS file pickers, and 8-tool MCP server).",
   "repository": "https://github.com/adpaolucci/mail2mail",
   "homepage": "https://guap.ca/mail2mail/",
   "license": "MIT",
@@ -11,7 +11,9 @@
     "mail2eml",
     "mail2mbox",
     "mail2jmap",
-    "mail2mcp"
+    "mail2mcp",
+    "mail2mail_validate",
+    "mail2batch"
   ],
   "requestFramePermissions": [],
   "majorCapabilities": [
@@ -19,9 +21,11 @@
     "Hardened Outlook MAPI COM PST router with size/year/N-way volume splitting",
     "RFC 8620/8621 JMAP client (Fastmail) & SQLite WAL incremental delta sync",
     "Forensic SHA-256 chain-of-custody CSV/JSONL manifests & Bates stamping",
-    "5-tool JSON-RPC 2.0 stdio MCP server & native OS file/folder pickers"
+    "Configuration-based JSON manifest batch queue processor with dependency ordering & checkpointing",
+    "Post-conversion structural validation against RFC 4155, RFC 5322/MIME, MS-PST, MS-CFB/OXMSG, OLM, Maildir, EMLX, and JMAP specs",
+    "8-tool JSON-RPC 2.0 stdio MCP server & native OS file/folder pickers"
   ],
-  "mcp_tools_count": 5,
+  "mcp_tools_count": 8,
   "target_mode": "dual",
   "supported_os": [
     "windows",
@@ -110,6 +114,58 @@
       "offline_args": [
         "--src",
         "--out-dir"
+      ],
+      "supported_os": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": null
+    },
+    {
+      "id": "mail2mail_validate",
+      "readOnly": true,
+      "summary": "Validate generated mailbox files against original format specifications and optionally reconcile against the original source.",
+      "target_mode": "dual",
+      "is_mutating": false,
+      "offline_args": [
+        "--src"
+      ],
+      "supported_os": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": null
+    },
+    {
+      "id": "mail2mail_batch",
+      "readOnly": false,
+      "summary": "Execute a JSON batch manifest containing multiple queued mailbox conversion jobs with dependency ordering, concurrency, and checkpointing.",
+      "target_mode": "dual",
+      "is_mutating": true,
+      "offline_args": [
+        "manifest"
+      ],
+      "supported_os": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": null
+    },
+    {
+      "id": "mail2mail_export_csv",
+      "readOnly": false,
+      "summary": "Export structured JMAP telemetry JSONL logs or batch conversion queue JSON reports directly to formatted, spreadsheet-safe CSV files.",
+      "target_mode": "dual",
+      "is_mutating": true,
+      "offline_args": [
+        "input_path",
+        "output_path"
       ],
       "supported_os": [
         "windows",

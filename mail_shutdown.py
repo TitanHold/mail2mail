@@ -47,6 +47,8 @@ class ShutdownController:
         self._old_handlers: dict[int, Any] = {}
         self._installed = False
         self._lock = threading.Lock()
+        self._orig_termios: Any = None
+        self._tty_fd: Optional[int] = None
 
     @classmethod
     def get_active(cls) -> Optional[ShutdownController]:
@@ -125,14 +127,45 @@ class ShutdownController:
             except (ValueError, OSError, RuntimeError):
                 pass
 
+        self._enable_posix_cbreak()
         self._installed = True
         ShutdownController._active_instance = self
 
+    def _enable_posix_cbreak(self) -> None:
+        """Put interactive POSIX TTY stdin into cbreak mode so single keypresses are read without Enter."""
+        if os.name == "nt" or self._orig_termios is not None:
+            return
+        if not (sys.stdin and hasattr(sys.stdin, "isatty") and sys.stdin.isatty()):
+            return
+        try:
+            import termios
+            import tty
+            fd = sys.stdin.fileno()
+            orig = termios.tcgetattr(fd)
+            tty.setcbreak(fd)
+            self._orig_termios = orig
+            self._tty_fd = fd
+        except Exception:
+            self._orig_termios = None
+            self._tty_fd = None
+
+    def _restore_posix_termios(self) -> None:
+        """Restore saved POSIX TTY attributes if cbreak mode was enabled."""
+        if self._orig_termios is not None and self._tty_fd is not None:
+            try:
+                import termios
+                termios.tcsetattr(self._tty_fd, termios.TCSADRAIN, self._orig_termios)
+            except Exception:
+                pass
+        self._orig_termios = None
+        self._tty_fd = None
+
     def restore(self) -> None:
-        """Restore original signal handlers."""
+        """Restore original signal handlers and terminal settings."""
         if not self._installed:
             return
 
+        self._restore_posix_termios()
         if threading.current_thread() is threading.main_thread():
             for sig, old in self._old_handlers.items():
                 try:
@@ -188,6 +221,7 @@ class ShutdownController:
 
         elif count >= 2:
             # Second signal -> immediate force termination
+            self._restore_posix_termios()
             emergency_msg = "\n[!] Force termination requested by user. Aborting process immediately.\n"
             try:
                 sys.stderr.write(emergency_msg)

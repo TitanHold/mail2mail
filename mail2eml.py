@@ -26,7 +26,7 @@ import os
 import sys
 import time
 from datetime import datetime, timezone
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 from mail_formats import (
     MSG_FLAG_EXPUNGED,
@@ -35,6 +35,7 @@ from mail_formats import (
     MSG_FLAG_READ,
     MSG_FLAG_REPLIED,
     WINDOWS_RESERVED_NAMES,
+    count_message_attachments,
     decode_imap_utf7,
     decode_modified_utf7,
     extract_best_datetime,
@@ -50,6 +51,7 @@ from mail_formats import (
 )
 from mail_audit import AuditLogger, AuditRecord, compute_sha256, perform_dry_run
 from mail_filter import DateFilter, FolderFilter, MigrationState, parse_size_bytes
+from mail_progress import CliProgressTracker, ThroughputHistoryStore, estimate_workload
 from mail_shutdown import ShutdownController
 
 _HEADER_PARSER = email.parser.BytesHeaderParser()
@@ -116,6 +118,9 @@ def export_to_eml(
     resume: Optional[Any] = None,
     parse_gmail: bool = True,
     shutdown: Optional[ShutdownController] = None,
+    show_progress: bool = True,
+    eta_history_path: Optional[str] = None,
+    use_eta_history: bool = True,
 ) -> Tuple[int, int, Dict[str, int], Dict[str, int]]:
     """
     Export messages from any supported format into .eml files.
@@ -159,9 +164,39 @@ def export_to_eml(
     started = time.time()
     i = 0
 
+    workload = estimate_workload(src_path)
+    progress_enabled = bool(show_progress and (not logger or not logger.quiet) and progress_every != 0)
+    history_store = ThroughputHistoryStore.default(
+        override_path=eta_history_path,
+        enabled=use_eta_history,
+    )
+    progress = CliProgressTracker(
+        label="mail2eml",
+        unit="msg",
+        total=workload.total_items,
+        total_bytes=(workload.total_bytes if not workload.is_compressed else None),
+        enabled=progress_enabled,
+        update_every=progress_every if progress_every and progress_every > 0 else 1000,
+        operation_key="eml",
+        history_store=history_store,
+    )
+    if progress_enabled:
+        progress.render_initial_estimate(detail="starting...")
+
+    has_pending_progress = False
+    pending_progress_bytes = 0
+
     try:
         for i, rec in enumerate(iter_mail_records(src_path, include_deleted=True, parse_gmail=parse_gmail), 1):
+            if has_pending_progress:
+                progress.update(
+                    delta=1,
+                    bytes_delta=pending_progress_bytes,
+                    detail=f"exported: {exported:,} skipped: {skipped:,}",
+                )
+                has_pending_progress = False
             if controller and controller.is_interrupted:
+                progress.clear_line()
                 if logger:
                     logger.warn(f"Graceful stop initiated: {controller.interruption_reason}")
                 break
@@ -169,6 +204,9 @@ def export_to_eml(
                 controller.check_pause()
 
             raw = rec.raw_bytes
+            raw_len = len(raw)
+            pending_progress_bytes = raw_len
+            has_pending_progress = True
             folder_display = os.sep.join(rec.folder_parts) if rec.folder_parts else "Root"
 
             # 1. Folder Inclusion / Exclusion Rule Filtering
@@ -288,7 +326,8 @@ def export_to_eml(
                         seen_keys.add(f"mid:{mid}")
                         seen_keys.add(f"sha256:{sha}")
 
-            if not include_deleted and (rec.is_deleted or is_expunged):
+            rec_flags_deleted = bool(rec.flags and rec.flags.get("is_deleted"))
+            if not include_deleted and (rec.is_deleted or rec_flags_deleted or is_expunged):
                 skipped += 1
                 skipped_deleted += 1
                 if logger and logger.audit_log_path:
@@ -396,7 +435,7 @@ def export_to_eml(
                         sender=safe_get_header(msg, "From", ""),
                         recipients="; ".join(safe_get_all_headers(msg, "To")),
                         size_bytes=size,
-                        attachment_count=0,
+                        attachment_count=count_message_attachments(raw),
                         sha256=compute_sha256(raw) if logger.audit_log_path else "",
                     ))
 
@@ -421,6 +460,7 @@ def export_to_eml(
                     pass
 
                 if logger:
+                    progress.clear_line()
                     logger.error(f"Failed to save {dest_path}", exc=e)
                     logger.record_failure(
                         source_file=rec.source_name,
@@ -431,24 +471,29 @@ def export_to_eml(
                         error_details=str(e),
                     )
                 else:
-                    print(f"[WARN] Failed to save {dest_path}: {e}")
+                    progress.log_line(f"[WARN] Failed to save {dest_path}: {e}")
                 skipped += 1
                 failed += 1
-
-            if progress_every and progress_every > 0 and i % progress_every == 0:
-                elapsed = time.time() - started
-                rate = exported / elapsed if elapsed > 0 else 0
-                if logger:
-                    logger.info(f"Processed {i:,} | exported: {exported:,} | skipped: {skipped:,} | {rate:.1f} msg/s")
-                else:
-                    print(f"Processed {i:,} | exported: {exported:,} | skipped: {skipped:,} | {rate:.1f} msg/s")
 
     except KeyboardInterrupt:
         if controller:
             controller.request_stop("KeyboardInterrupt (Ctrl+C)")
         elif logger:
+            progress.clear_line()
             logger.warn("Interrupted by user (Ctrl+C)")
     finally:
+        if has_pending_progress:
+            progress.update(
+                delta=1,
+                bytes_delta=pending_progress_bytes,
+                detail=f"exported: {exported:,} skipped: {skipped:,}",
+            )
+            has_pending_progress = False
+        is_halted_now = bool(controller and controller.is_interrupted)
+        progress.finish(
+            status="Paused" if is_halted_now else "Done",
+            detail=f"exported: {exported:,} skipped: {skipped:,}",
+        )
         if state:
             state.close()
 
@@ -545,7 +590,10 @@ def build_arg_parser(prog: Optional[str] = None) -> argparse.ArgumentParser:
         action="store_true",
         help="Disable automatic Google Takeout X-Gmail-Labels folder hierarchy reconstruction",
     )
-    ap.add_argument("--progress-every", type=int, default=1000, help="Log progress every N messages (0 = disabled)")
+    ap.add_argument("--progress-every", type=int, default=1000, help="Log progress every N messages on non-TTY streams (0 = disabled)")
+    ap.add_argument("--no-progress", action="store_true", help="Disable live CLI progress bar and ETA output")
+    ap.add_argument("--eta-history", dest="eta_history", default=None, help="Path to JSON file storing historical throughput for predictive ETA")
+    ap.add_argument("--no-eta-history", action="store_true", help="Disable loading/saving historical transfer throughput for predictive ETA")
     ap.add_argument("--audit-log", help="Path to write structured audit manifest (.csv or .jsonl)")
     ap.add_argument("--error-log", help="Path to write structured failure report (.jsonl)")
     ap.add_argument("--log-file", help="Path to write persistent operational log file")
@@ -585,7 +633,7 @@ def main(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> None:
         sys.exit(1)
 
     if args.dry_run:
-        perform_dry_run(src_path)
+        perform_dry_run(src_path, show_progress=(not args.quiet and not args.no_progress))
         return
 
     out_dir = args.out_opt or args.out_pos
@@ -609,12 +657,21 @@ def main(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> None:
     if args.split_size:
         max_dir_gb = parse_size_bytes(args.split_size) / (1024**3)
 
+    resume_same_audit = bool(
+        args.resume is True
+        or (
+            isinstance(args.resume, str)
+            and args.audit_log
+            and os.path.abspath(args.resume) == os.path.abspath(args.audit_log)
+        )
+    )
     logger = AuditLogger(
         audit_log_path=args.audit_log,
         error_log_path=args.error_log,
         log_file_path=args.log_file,
         quiet=args.quiet,
         verbose=args.verbose,
+        append=resume_same_audit,
     )
 
     with ShutdownController(tool_name="mail2eml", logger=logger) as shutdown:
@@ -644,6 +701,9 @@ def main(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> None:
                 resume=args.resume,
                 parse_gmail=not args.no_gmail_labels,
                 shutdown=shutdown,
+                show_progress=(not args.quiet and not args.no_progress),
+                eta_history_path=args.eta_history,
+                use_eta_history=(not args.no_eta_history),
             )
             if shutdown.is_interrupted:
                 sys.exit(130)

@@ -68,14 +68,23 @@ mail2mbox = "mail2mbox:main"
 mail2pst = "mail2pst:main"
 mail2jmap = "mail2jmap:main"
 mail2mcp = "mail2mcp:main"
+mail2mail_validate = "mail_validate:main"
+mail2batch = "mail_batch:main"
 
 [tool.setuptools]
 py-modules = [
     "file_picker",
+    "jmap_logger",
     "mail_formats",
     "mail_audit",
     "mail_filter",
+    "mail_progress",
     "mail_shutdown",
+    "mail_validate",
+    "mail_batch",
+    "mail_csv_export",
+    "mail_inspect",
+    "mail_io_utils",
     "mail2mail",
     "mail2eml",
     "mail2mbox",

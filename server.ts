@@ -1,0 +1,939 @@
+import fs from 'node:fs/promises';
+import type { Dirent } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import express from 'express';
+import type { Express, Request, Response } from 'express';
+import {
+  createBearerAuth,
+  type BearerAuthOptions,
+} from './serverAuth';
+import {
+  DEFAULT_JMAP_SESSION_URL,
+  redactSensitiveText,
+  sanitizeTelemetryEvent,
+  validateJmapMethodCalls,
+  validateSameOriginJmapUrl,
+  validateUpstreamJmapUrl,
+} from './serverJmapSecurity';
+
+const PORT = Number(process.env.PORT ?? 3000);
+const DEFAULT_WORKSPACE_ROOT = path.resolve(process.cwd());
+export const DEFAULT_MAX_LOG_BYTES = 15 * 1024 * 1024; // 15 MB safety ceiling
+const DEFAULT_LIVE_TELEMETRY_FILE = 'samples/jmap_logs/live_telemetry.jsonl';
+const MAX_TELEMETRY_BATCH_EVENTS = 250;
+const MAX_UPSTREAM_JMAP_BYTES = 5 * 1024 * 1024; // 5 MB safety ceiling
+
+const IGNORED_DIRS = new Set([
+  'node_modules',
+  '.git',
+  'dist',
+  'build',
+  '.playwright-cli',
+  '__pycache__',
+  '.venv',
+  'venv',
+  'tests',
+  'src',
+]);
+
+const SKIPPED_JSON_NAMES = new Set([
+  'package.json',
+  'package-lock.json',
+  'tsconfig.json',
+  'metadata.json',
+  'mcp.json',
+]);
+
+export interface DiscoveredLogFile {
+  file: string;
+  name: string;
+  directory: string;
+  sizeBytes: number;
+  updatedAt: string;
+  lineCount: number;
+  runId: string | null;
+  status: string | null;
+}
+
+export interface DiscoveredBatchFile {
+  file: string;
+  name: string;
+  directory: string;
+  sizeBytes: number;
+  updatedAt: string;
+  queueName: string;
+  jobCount: number;
+  status: string | null;
+}
+
+export type SafePathResult =
+  | { ok: true; realPath: string; relPath: string }
+  | { ok: false; status: 400 | 403 | 404; error: string };
+
+function hasBlockedSegment(relPath: string): boolean {
+  if (!relPath || relPath === '.' || relPath.startsWith('..')) {
+    return true;
+  }
+  const segments = relPath.split(path.sep).filter(Boolean);
+  if (segments.length === 0) return true;
+
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i];
+    if (seg === '.' || seg === '..' || seg.startsWith('.')) {
+      return true;
+    }
+    const isDirSegment = i < segments.length - 1;
+    if (isDirSegment && IGNORED_DIRS.has(seg)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isWithinDirectory(baseDir: string, candidatePath: string): boolean {
+  const normalizedBase = path.resolve(baseDir);
+  const normalizedCandidate = path.resolve(candidatePath);
+  const basePrefix = normalizedBase.endsWith(path.sep)
+    ? normalizedBase
+    : normalizedBase + path.sep;
+  return normalizedCandidate.startsWith(basePrefix);
+}
+
+export async function resolveSafeWorkspaceFile(
+  workspaceRoot: string,
+  requested: string
+): Promise<SafePathResult> {
+  const trimmed = requested.trim();
+  if (!trimmed || trimmed.includes('\0')) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Missing or invalid file query parameter.',
+    };
+  }
+
+  if (path.isAbsolute(trimmed)) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'Access outside workspace directory is not permitted.',
+    };
+  }
+
+  const normalizedRoot = path.resolve(workspaceRoot);
+  const candidate = path.resolve(normalizedRoot, trimmed);
+  if (!isWithinDirectory(normalizedRoot, candidate)) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'Access outside workspace directory is not permitted.',
+    };
+  }
+
+  const lexicalRel = path.relative(normalizedRoot, candidate);
+  if (hasBlockedSegment(lexicalRel)) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'Access to hidden or restricted workspace directories is not permitted.',
+    };
+  }
+
+  let realRoot: string;
+  try {
+    realRoot = await fs.realpath(normalizedRoot);
+  } catch {
+    return {
+      ok: false,
+      status: 404,
+      error: 'Workspace root is unavailable.',
+    };
+  }
+
+  let realCandidate: string;
+  try {
+    realCandidate = await fs.realpath(candidate);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      return {
+        ok: false,
+        status: 404,
+        error: 'Requested file was not found.',
+      };
+    }
+    return {
+      ok: false,
+      status: 403,
+      error: 'Requested file cannot be accessed.',
+    };
+  }
+
+  if (!isWithinDirectory(realRoot, realCandidate)) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'Access outside workspace directory is not permitted.',
+    };
+  }
+
+  const realRel = path.relative(realRoot, realCandidate);
+  if (hasBlockedSegment(realRel)) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'Access to hidden or restricted workspace directories is not permitted.',
+    };
+  }
+
+  return {
+    ok: true,
+    realPath: realCandidate,
+    relPath: realRel.split(path.sep).join('/'),
+  };
+}
+
+export function isBatchQueuePayload(parsed: unknown): boolean {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return false;
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (!Array.isArray(obj.jobs)) {
+    return false;
+  }
+  return obj.jobs.every((item) => Boolean(item) && typeof item === 'object' && !Array.isArray(item));
+}
+
+async function inspectJsonlHeader(
+  absPath: string
+): Promise<{ lineCount: number; runId: string | null; status: string | null }> {
+  try {
+    const raw = await fs.readFile(absPath, 'utf-8');
+    const lines = raw.split(/\r?\n/).filter((l) => l.trim().length > 0);
+    let runId: string | null = null;
+    let status: string | null = null;
+    for (const line of lines) {
+      try {
+        const obj = JSON.parse(line) as Record<string, unknown>;
+        if (!runId && typeof obj.run_id === 'string') {
+          runId = obj.run_id;
+        }
+        if (obj.event === 'sync_complete' && typeof obj.status === 'string') {
+          status = obj.status;
+        }
+      } catch {
+        // Skip malformed line during quick preview scan
+      }
+    }
+    return { lineCount: lines.length, runId, status };
+  } catch {
+    return { lineCount: 0, runId: null, status: null };
+  }
+}
+
+export async function discoverJmapLogFiles(
+  workspaceRoot = DEFAULT_WORKSPACE_ROOT,
+  maxLogBytes = DEFAULT_MAX_LOG_BYTES
+): Promise<DiscoveredLogFile[]> {
+  const results: DiscoveredLogFile[] = [];
+  const normalizedRoot = path.resolve(workspaceRoot);
+
+  const scanDir = async (dirPath: string, depth: number): Promise<void> => {
+    if (depth > 3) return;
+    let entries: Dirent[];
+    try {
+      entries = await fs.readdir(dirPath, { withFileTypes: true });
+    } catch {
+      return;
+    }
+
+    for (const entry of entries) {
+      if (entry.name.startsWith('.')) continue;
+      if (entry.isSymbolicLink()) continue;
+      const fullPath = path.join(dirPath, entry.name);
+      if (entry.isDirectory()) {
+        if (!IGNORED_DIRS.has(entry.name)) {
+          await scanDir(fullPath, depth + 1);
+        }
+      } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.jsonl')) {
+        try {
+          const stat = await fs.stat(fullPath);
+          if (stat.size > maxLogBytes) continue;
+          const relPath = path.relative(normalizedRoot, fullPath).split(path.sep).join('/');
+          const meta = await inspectJsonlHeader(fullPath);
+          results.push({
+            file: relPath,
+            name: entry.name,
+            directory: path.dirname(relPath) === '.' ? '/' : path.dirname(relPath),
+            sizeBytes: stat.size,
+            updatedAt: stat.mtime.toISOString(),
+            lineCount: meta.lineCount,
+            runId: meta.runId,
+            status: meta.status,
+          });
+        } catch {
+          // Ignore unreadable file
+        }
+      }
+    }
+  };
+
+  await scanDir(normalizedRoot, 0);
+
+  // Prioritize error-incident log first so all three chart panels show full telemetry on initial paint
+  results.sort((a, b) => {
+    const score = (item: DiscoveredLogFile): number => {
+      if (item.name.includes('with_errors')) return 0;
+      if (item.name.includes('full_sync')) return 1;
+      if (item.name.includes('incremental')) return 2;
+      return 3;
+    };
+    const diff = score(a) - score(b);
+    return diff !== 0 ? diff : a.file.localeCompare(b.file);
+  });
+
+  return results;
+}
+
+async function inspectBatchJson(
+  absPath: string
+): Promise<{ queueName: string; jobCount: number; status: string | null } | null> {
+  try {
+    const raw = await fs.readFile(absPath, 'utf-8');
+    const parsed = JSON.parse(raw) as unknown;
+    if (!isBatchQueuePayload(parsed)) return null;
+    const obj = parsed as Record<string, unknown>;
+    const jobs = obj.jobs as unknown[];
+    if (jobs.length === 0) return null;
+    const queueName =
+      typeof obj.name === 'string' && obj.name.trim()
+        ? obj.name.trim()
+        : path.basename(absPath);
+    const status = typeof obj.status === 'string' ? obj.status : null;
+    return { queueName, jobCount: jobs.length, status };
+  } catch {
+    return null;
+  }
+}
+
+export async function discoverBatchQueueFiles(
+  workspaceRoot = DEFAULT_WORKSPACE_ROOT,
+  maxLogBytes = DEFAULT_MAX_LOG_BYTES
+): Promise<DiscoveredBatchFile[]> {
+  const results: DiscoveredBatchFile[] = [];
+  const normalizedRoot = path.resolve(workspaceRoot);
+
+  const scanDir = async (dirPath: string, depth: number): Promise<void> => {
+    if (depth > 3) return;
+    let entries: Dirent[];
+    try {
+      entries = await fs.readdir(dirPath, { withFileTypes: true });
+    } catch {
+      return;
+    }
+
+    for (const entry of entries) {
+      if (entry.name.startsWith('.')) continue;
+      if (entry.isSymbolicLink()) continue;
+      const fullPath = path.join(dirPath, entry.name);
+      if (entry.isDirectory()) {
+        if (!IGNORED_DIRS.has(entry.name)) {
+          await scanDir(fullPath, depth + 1);
+        }
+      } else if (
+        entry.isFile() &&
+        entry.name.toLowerCase().endsWith('.json') &&
+        !SKIPPED_JSON_NAMES.has(entry.name.toLowerCase())
+      ) {
+        try {
+          const stat = await fs.stat(fullPath);
+          if (stat.size > maxLogBytes) continue;
+          const meta = await inspectBatchJson(fullPath);
+          if (!meta) continue;
+          const relPath = path.relative(normalizedRoot, fullPath).split(path.sep).join('/');
+          results.push({
+            file: relPath,
+            name: entry.name,
+            directory: path.dirname(relPath) === '.' ? '/' : path.dirname(relPath),
+            sizeBytes: stat.size,
+            updatedAt: stat.mtime.toISOString(),
+            queueName: meta.queueName,
+            jobCount: meta.jobCount,
+            status: meta.status,
+          });
+        } catch {
+          // Ignore unreadable file
+        }
+      }
+    }
+  };
+
+  await scanDir(normalizedRoot, 0);
+
+  results.sort((a, b) => {
+    const score = (item: DiscoveredBatchFile): number => {
+      if (item.name.includes('queue_report')) return 0;
+      if (item.name.includes('report')) return 1;
+      if (item.name.includes('manifest')) return 2;
+      return 3;
+    };
+    const diff = score(a) - score(b);
+    return diff !== 0 ? diff : a.file.localeCompare(b.file);
+  });
+
+  return results;
+}
+
+async function resolveSafeTelemetryWriteTarget(
+  workspaceRoot: string,
+  requested: string
+): Promise<SafePathResult> {
+  const trimmed = requested.trim();
+  if (!trimmed || trimmed.includes('\0') || !trimmed.toLowerCase().endsWith('.jsonl')) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Telemetry target file must be a relative .jsonl workspace path.',
+    };
+  }
+  if (path.isAbsolute(trimmed)) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'Telemetry target outside workspace directory is not permitted.',
+    };
+  }
+
+  const normalizedRoot = path.resolve(workspaceRoot);
+  const candidate = path.resolve(normalizedRoot, trimmed);
+  if (!isWithinDirectory(normalizedRoot, candidate)) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'Telemetry target outside workspace directory is not permitted.',
+    };
+  }
+
+  const lexicalRel = path.relative(normalizedRoot, candidate);
+  if (hasBlockedSegment(lexicalRel)) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'Telemetry target inside hidden or restricted directories is not permitted.',
+    };
+  }
+
+  let realRoot: string;
+  try {
+    realRoot = await fs.realpath(normalizedRoot);
+  } catch {
+    return {
+      ok: false,
+      status: 404,
+      error: 'Workspace root is unavailable.',
+    };
+  }
+
+  // Verify the nearest existing ancestor directory resolves inside realRoot (prevents symlink escape)
+  let probeDir = path.dirname(candidate);
+  while (true) {
+    try {
+      const realProbe = await fs.realpath(probeDir);
+      if (realProbe !== realRoot && !isWithinDirectory(realRoot, realProbe)) {
+        return {
+          ok: false,
+          status: 403,
+          error: 'Telemetry target resolves outside workspace directory.',
+        };
+      }
+      break;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code !== 'ENOENT') {
+        return {
+          ok: false,
+          status: 403,
+          error: 'Telemetry target directory cannot be accessed.',
+        };
+      }
+      const parent = path.dirname(probeDir);
+      if (parent === probeDir || !isWithinDirectory(normalizedRoot, probeDir)) {
+        return {
+          ok: false,
+          status: 403,
+          error: 'Telemetry target outside workspace directory is not permitted.',
+        };
+      }
+      probeDir = parent;
+    }
+  }
+
+  // If the file already exists, refuse symlinks and confirm realpath confinement
+  try {
+    const lstat = await fs.lstat(candidate);
+    if (lstat.isSymbolicLink() || !lstat.isFile()) {
+      return {
+        ok: false,
+        status: 403,
+        error: 'Telemetry target cannot be a symbolic link or directory.',
+      };
+    }
+    const realFile = await fs.realpath(candidate);
+    if (!isWithinDirectory(realRoot, realFile)) {
+      return {
+        ok: false,
+        status: 403,
+        error: 'Telemetry target resolves outside workspace directory.',
+      };
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code !== 'ENOENT') {
+      return {
+        ok: false,
+        status: 403,
+        error: 'Telemetry target cannot be accessed.',
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    realPath: candidate,
+    relPath: lexicalRel.split(path.sep).join('/'),
+  };
+}
+
+async function readBoundedResponseText(res: globalThis.Response, maxBytes: number): Promise<string> {
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (buf.byteLength > maxBytes) {
+    throw new Error(`Upstream JMAP response exceeded ${maxBytes} byte safety limit.`);
+  }
+  return buf.toString('utf-8');
+}
+
+export interface CreateAppOptions {
+  workspaceRoot?: string;
+  maxLogBytes?: number;
+  auth?: BearerAuthOptions;
+  jmapToken?: string;
+  jmapSessionUrl?: string;
+  allowLoopbackJmapHttp?: boolean;
+}
+
+export function createApp(options: CreateAppOptions = {}): Express {
+  const workspaceRoot = path.resolve(options.workspaceRoot ?? DEFAULT_WORKSPACE_ROOT);
+  const maxLogBytes = options.maxLogBytes ?? DEFAULT_MAX_LOG_BYTES;
+  const auth = createBearerAuth(options.auth);
+  const jmapToken = (options.jmapToken ?? process.env.MAIL2MAIL_JMAP_TOKEN ?? '').trim();
+  const jmapSessionUrl = (
+    options.jmapSessionUrl ??
+    process.env.MAIL2MAIL_JMAP_SESSION_URL ??
+    DEFAULT_JMAP_SESSION_URL
+  ).trim();
+  const allowLoopbackJmapHttp = Boolean(options.allowLoopbackJmapHttp);
+  const redactionSecrets = [
+    ...auth.getConfiguredSecretsForRedaction(),
+    ...(jmapToken ? [jmapToken] : []),
+  ];
+
+  const app = express();
+  app.disable('x-powered-by');
+  app.use(express.json({ limit: '2mb' }));
+
+  app.use('/api', (_req: Request, res: Response, next) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    next();
+  });
+
+  app.get('/health', (_req: Request, res: Response) => {
+    res.json({ status: 'ok', service: 'mail2mail-jmap-visualizer' });
+  });
+
+  // --- Local Read-Only Telemetry & Batch Queue Discovery ---
+  app.get('/api/jmap-logs', async (_req: Request, res: Response) => {
+    const files = await discoverJmapLogFiles(workspaceRoot, maxLogBytes);
+    res.json({ files });
+  });
+
+  app.get('/api/jmap-logs/content', async (req: Request, res: Response) => {
+    const requested = typeof req.query.file === 'string' ? req.query.file.trim() : '';
+    if (!requested || requested.includes('\0')) {
+      res.status(400).json({ error: 'Missing or invalid file query parameter.' });
+      return;
+    }
+
+    const lowerRequested = requested.toLowerCase();
+    if (!lowerRequested.endsWith('.jsonl') && !lowerRequested.endsWith('.log')) {
+      res.status(400).json({ error: 'Only .jsonl and .log JMAP log files may be loaded.' });
+      return;
+    }
+
+    const safe = await resolveSafeWorkspaceFile(workspaceRoot, requested);
+    if (!safe.ok) {
+      res.status(safe.status).json({ error: safe.error });
+      return;
+    }
+
+    const lowerReal = safe.realPath.toLowerCase();
+    if (!lowerReal.endsWith('.jsonl') && !lowerReal.endsWith('.log')) {
+      res.status(400).json({ error: 'Only .jsonl and .log JMAP log files may be loaded.' });
+      return;
+    }
+
+    try {
+      const stat = await fs.stat(safe.realPath);
+      if (!stat.isFile()) {
+        res.status(404).json({ error: 'Requested log file was not found.' });
+        return;
+      }
+      if (stat.size > maxLogBytes) {
+        res.status(413).json({ error: 'Log file exceeds the 15 MB visualization limit.' });
+        return;
+      }
+      const content = await fs.readFile(safe.realPath, 'utf-8');
+      res.json({
+        file: safe.relPath,
+        name: path.basename(safe.realPath),
+        sizeBytes: stat.size,
+        updatedAt: stat.mtime.toISOString(),
+        content,
+      });
+    } catch {
+      res.status(404).json({ error: 'Requested log file could not be read.' });
+    }
+  });
+
+  app.post('/api/jmap-logs/events', auth.requireBearerAuth, async (req: Request, res: Response) => {
+    const body = req.body;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      res.status(400).json({ error: 'Request body must be a JSON object.' });
+      return;
+    }
+
+    const rawEvents = Array.isArray((body as Record<string, unknown>).events)
+      ? ((body as Record<string, unknown>).events as unknown[])
+      : [body];
+
+    if (rawEvents.length === 0 || rawEvents.length > MAX_TELEMETRY_BATCH_EVENTS) {
+      res.status(400).json({
+        error: `Provide between 1 and ${MAX_TELEMETRY_BATCH_EVENTS} telemetry events per request.`,
+      });
+      return;
+    }
+
+    const sanitizedLines: string[] = [];
+    for (const rawEv of rawEvents) {
+      const checked = sanitizeTelemetryEvent(rawEv, redactionSecrets);
+      if (!checked.ok) {
+        res.status(400).json({ error: checked.error });
+        return;
+      }
+      sanitizedLines.push(JSON.stringify(checked.event));
+    }
+
+    const requestedTarget =
+      typeof (body as Record<string, unknown>).targetFile === 'string' &&
+      ((body as Record<string, unknown>).targetFile as string).trim()
+        ? ((body as Record<string, unknown>).targetFile as string).trim()
+        : DEFAULT_LIVE_TELEMETRY_FILE;
+
+    const safeTarget = await resolveSafeTelemetryWriteTarget(workspaceRoot, requestedTarget);
+    if (!safeTarget.ok) {
+      res.status(safeTarget.status).json({ error: safeTarget.error });
+      return;
+    }
+
+    const payloadText = `${sanitizedLines.join('\n')}\n`;
+    const payloadBytes = Buffer.byteLength(payloadText, 'utf-8');
+
+    try {
+      await fs.mkdir(path.dirname(safeTarget.realPath), { recursive: true });
+      let currentSize = 0;
+      try {
+        const stat = await fs.lstat(safeTarget.realPath);
+        if (stat.isSymbolicLink() || !stat.isFile()) {
+          res.status(403).json({ error: 'Telemetry target cannot be a symbolic link or directory.' });
+          return;
+        }
+        currentSize = stat.size;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | undefined)?.code;
+        if (code !== 'ENOENT') {
+          res.status(500).json({ error: 'Unable to inspect telemetry log target.' });
+          return;
+        }
+      }
+
+      if (currentSize + payloadBytes > maxLogBytes) {
+        res.status(413).json({ error: 'Appending events would exceed the workspace log size ceiling.' });
+        return;
+      }
+
+      await fs.appendFile(safeTarget.realPath, payloadText, { encoding: 'utf-8', mode: 0o600 });
+      res.status(201).json({
+        accepted: sanitizedLines.length,
+        file: safeTarget.relPath,
+      });
+    } catch {
+      res.status(500).json({ error: 'Failed to persist telemetry events.' });
+    }
+  });
+
+  // --- Local Read-Only Batch Queue Endpoints ---
+  app.get('/api/batch-queues', async (_req: Request, res: Response) => {
+    const files = await discoverBatchQueueFiles(workspaceRoot, maxLogBytes);
+    res.json({ files });
+  });
+
+  app.get('/api/batch-queues/content', async (req: Request, res: Response) => {
+    const requested = typeof req.query.file === 'string' ? req.query.file.trim() : '';
+    if (!requested || requested.includes('\0')) {
+      res.status(400).json({ error: 'Missing or invalid file query parameter.' });
+      return;
+    }
+
+    if (!requested.toLowerCase().endsWith('.json')) {
+      res.status(400).json({ error: 'Only .json batch queue files may be loaded.' });
+      return;
+    }
+
+    if (SKIPPED_JSON_NAMES.has(path.basename(requested).toLowerCase())) {
+      res.status(403).json({ error: 'Configuration JSON files cannot be loaded as batch queues.' });
+      return;
+    }
+
+    const safe = await resolveSafeWorkspaceFile(workspaceRoot, requested);
+    if (!safe.ok) {
+      res.status(safe.status).json({ error: safe.error });
+      return;
+    }
+
+    const realBase = path.basename(safe.realPath).toLowerCase();
+    if (!realBase.endsWith('.json') || SKIPPED_JSON_NAMES.has(realBase)) {
+      res.status(403).json({ error: 'Configuration JSON files cannot be loaded as batch queues.' });
+      return;
+    }
+
+    try {
+      const stat = await fs.stat(safe.realPath);
+      if (!stat.isFile()) {
+        res.status(404).json({ error: 'Requested batch queue file was not found.' });
+        return;
+      }
+      if (stat.size > maxLogBytes) {
+        res.status(413).json({ error: 'Batch queue file exceeds the 15 MB visualization limit.' });
+        return;
+      }
+      const content = await fs.readFile(safe.realPath, 'utf-8');
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(content);
+      } catch {
+        res.status(400).json({ error: 'Requested file is not valid JSON.' });
+        return;
+      }
+      if (!isBatchQueuePayload(parsed)) {
+        res.status(400).json({ error: 'File does not contain a valid batch queue payload.' });
+        return;
+      }
+      res.json({
+        file: safe.relPath,
+        name: path.basename(safe.realPath),
+        sizeBytes: stat.size,
+        updatedAt: stat.mtime.toISOString(),
+        content,
+      });
+    } catch {
+      res.status(404).json({ error: 'Requested batch queue file could not be read.' });
+    }
+  });
+
+  // --- Protected Server-Side JMAP API Proxy Endpoints ---
+  app.get('/api/jmap/session', auth.requireBearerAuth, async (_req: Request, res: Response) => {
+    if (!jmapToken) {
+      res.status(503).json({
+        error: 'Server JMAP Bearer token is not configured (set MAIL2MAIL_JMAP_TOKEN).',
+      });
+      return;
+    }
+
+    const checkedUrl = validateUpstreamJmapUrl(jmapSessionUrl, {
+      allowLoopbackHttp: allowLoopbackJmapHttp,
+    });
+    if (!checkedUrl.ok) {
+      res.status(400).json({ error: checkedUrl.error });
+      return;
+    }
+
+    try {
+      const upstream = await fetch(checkedUrl.url.toString(), {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${jmapToken}`,
+          Accept: 'application/json',
+          'User-Agent': 'mail2mail/2.3.0 (Backend JMAP Proxy)',
+        },
+        redirect: 'error',
+        signal: AbortSignal.timeout(15_000),
+      });
+
+      const rawText = await readBoundedResponseText(upstream, MAX_UPSTREAM_JMAP_BYTES);
+      if (!upstream.ok) {
+        res.status(upstream.status === 401 || upstream.status === 403 ? 502 : upstream.status).json({
+          error: redactSensitiveText(
+            `Upstream JMAP session discovery failed with HTTP ${upstream.status}.`,
+            redactionSecrets
+          ),
+        });
+        return;
+      }
+
+      const data = JSON.parse(rawText) as Record<string, unknown>;
+      const discoveredApiUrl = typeof data.apiUrl === 'string' ? data.apiUrl : '';
+      if (discoveredApiUrl) {
+        const sameOrigin = validateSameOriginJmapUrl(checkedUrl.url.toString(), discoveredApiUrl, {
+          allowLoopbackHttp: allowLoopbackJmapHttp,
+        });
+        if (!sameOrigin.ok) {
+          res.status(502).json({ error: sameOrigin.error });
+          return;
+        }
+      }
+
+      res.json({
+        apiUrl: discoveredApiUrl,
+        primaryAccounts: data.primaryAccounts ?? {},
+        accounts: data.accounts ?? {},
+        capabilities: data.capabilities ?? {},
+      });
+    } catch (err) {
+      res.status(502).json({
+        error: redactSensitiveText(
+          err instanceof Error ? err.message : 'Unable to reach upstream JMAP session endpoint.',
+          redactionSecrets
+        ),
+      });
+    }
+  });
+
+  app.post('/api/jmap/request', auth.requireBearerAuth, async (req: Request, res: Response) => {
+    if (!jmapToken) {
+      res.status(503).json({
+        error: 'Server JMAP Bearer token is not configured (set MAIL2MAIL_JMAP_TOKEN).',
+      });
+      return;
+    }
+
+    const body = req.body as Record<string, unknown> | undefined;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      res.status(400).json({ error: 'Request body must be a JSON object.' });
+      return;
+    }
+
+    const rawApiUrl = typeof body.apiUrl === 'string' ? body.apiUrl.trim() : '';
+    if (!rawApiUrl) {
+      res.status(400).json({ error: 'Target JMAP apiUrl is required.' });
+      return;
+    }
+
+    const targetCheck = validateSameOriginJmapUrl(jmapSessionUrl, rawApiUrl, {
+      allowLoopbackHttp: allowLoopbackJmapHttp,
+    });
+    if (!targetCheck.ok) {
+      res.status(400).json({ error: targetCheck.error });
+      return;
+    }
+
+    const callsCheck = validateJmapMethodCalls(body.methodCalls);
+    if (!callsCheck.ok) {
+      res.status(400).json({ error: callsCheck.error });
+      return;
+    }
+
+    const usingCapabilities = Array.isArray(body.using)
+      ? body.using
+          .filter((u): u is string => typeof u === 'string' && u.trim().length > 0)
+          .slice(0, 16)
+      : ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:mail'];
+
+    try {
+      const upstream = await fetch(targetCheck.url.toString(), {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${jmapToken}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'User-Agent': 'mail2mail/2.3.0 (Backend JMAP Proxy)',
+        },
+        body: JSON.stringify({
+          using: usingCapabilities,
+          methodCalls: callsCheck.calls,
+        }),
+        redirect: 'error',
+        signal: AbortSignal.timeout(15_000),
+      });
+
+      const rawText = await readBoundedResponseText(upstream, MAX_UPSTREAM_JMAP_BYTES);
+      if (!upstream.ok) {
+        res.status(upstream.status === 401 || upstream.status === 403 ? 502 : upstream.status).json({
+          error: redactSensitiveText(
+            `Upstream JMAP API request failed with HTTP ${upstream.status}.`,
+            redactionSecrets
+          ),
+        });
+        return;
+      }
+
+      const parsed = JSON.parse(rawText) as unknown;
+      res.json(parsed);
+    } catch (err) {
+      res.status(502).json({
+        error: redactSensitiveText(
+          err instanceof Error ? err.message : 'Unable to execute upstream JMAP API request.',
+          redactionSecrets
+        ),
+      });
+    }
+  });
+
+  return app;
+}
+
+async function startServer() {
+  const app = createApp({ workspaceRoot: DEFAULT_WORKSPACE_ROOT });
+  const isProd = process.env.NODE_ENV === 'production';
+
+  if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true, hmr: false },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.join(DEFAULT_WORKSPACE_ROOT, 'dist');
+    app.use(express.static(distDir));
+    app.get('/{*splat}', (_req: Request, res: Response) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`mail2mail JMAP analytics server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+const isMainModule =
+  process.argv[1] !== undefined &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isMainModule) {
+  startServer().catch((err) => {
+    console.error('Failed to start server:', err);
+    process.exit(1);
+  });
+}

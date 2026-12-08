@@ -37,60 +37,60 @@ class TestFilePicker(unittest.TestCase):
         with patch("file_picker._is_headless", return_value=True):
             self.assertFalse(file_picker._tkinter_available())
 
-    @patch("tkinter.Tk")
-    @patch("tkinter.filedialog.askopenfilename", return_value="C:\\Mail\\test.mbox")
-    def test_tk_pick_open_file_single(self, mock_ask, mock_tk_cls):
+    @staticmethod
+    def _mock_tk_modules(fd_attr: str, return_value):
+        mock_tk = MagicMock()
         mock_root = MagicMock()
-        mock_tk_cls.return_value = mock_root
+        mock_tk.Tk.return_value = mock_root
+        mock_fd = MagicMock()
+        setattr(mock_fd, fd_attr, MagicMock(return_value=return_value))
+        mock_tk.filedialog = mock_fd
+        return mock_tk, mock_fd, mock_root
 
-        res = file_picker._tk_pick_open_file(
-            title="Open Mail",
-            filetypes=file_picker.MAIL_FILETYPES,
-            multiple=False,
-            initialdir=None,
-        )
+    def test_tk_pick_open_file_single(self):
+        mock_tk, mock_fd, mock_root = self._mock_tk_modules("askopenfilename", "C:\\Mail\\test.mbox")
+        with patch.dict(sys.modules, {"tkinter": mock_tk, "tkinter.filedialog": mock_fd}):
+            res = file_picker._tk_pick_open_file(
+                title="Open Mail",
+                filetypes=file_picker.MAIL_FILETYPES,
+                multiple=False,
+                initialdir=None,
+            )
         self.assertEqual(res, os.path.normpath("C:\\Mail\\test.mbox"))
         mock_root.withdraw.assert_called_once()
         mock_root.destroy.assert_called_once()
 
-    @patch("tkinter.Tk")
-    @patch("tkinter.filedialog.askopenfilenames", return_value=["C:\\Mail\\1.mbox", "C:\\Mail\\2.mbox"])
-    def test_tk_pick_open_file_multiple(self, mock_ask, mock_tk_cls):
-        mock_root = MagicMock()
-        mock_tk_cls.return_value = mock_root
-
-        res = file_picker._tk_pick_open_file(
-            title="Open Mail",
-            filetypes=file_picker.MAIL_FILETYPES,
-            multiple=True,
-            initialdir=None,
+    def test_tk_pick_open_file_multiple(self):
+        mock_tk, mock_fd, mock_root = self._mock_tk_modules(
+            "askopenfilenames", ["C:\\Mail\\1.mbox", "C:\\Mail\\2.mbox"]
         )
+        with patch.dict(sys.modules, {"tkinter": mock_tk, "tkinter.filedialog": mock_fd}):
+            res = file_picker._tk_pick_open_file(
+                title="Open Mail",
+                filetypes=file_picker.MAIL_FILETYPES,
+                multiple=True,
+                initialdir=None,
+            )
         self.assertEqual(res, [os.path.normpath("C:\\Mail\\1.mbox"), os.path.normpath("C:\\Mail\\2.mbox")])
         mock_root.destroy.assert_called_once()
 
-    @patch("tkinter.Tk")
-    @patch("tkinter.filedialog.askdirectory", return_value="C:\\Mail\\Thunderbird")
-    def test_tk_pick_folder(self, mock_ask, mock_tk_cls):
-        mock_root = MagicMock()
-        mock_tk_cls.return_value = mock_root
-
-        res = file_picker._tk_pick_folder(title="Folder", initialdir=None)
+    def test_tk_pick_folder(self):
+        mock_tk, mock_fd, mock_root = self._mock_tk_modules("askdirectory", "C:\\Mail\\Thunderbird")
+        with patch.dict(sys.modules, {"tkinter": mock_tk, "tkinter.filedialog": mock_fd}):
+            res = file_picker._tk_pick_folder(title="Folder", initialdir=None)
         self.assertEqual(res, os.path.normpath("C:\\Mail\\Thunderbird"))
         mock_root.destroy.assert_called_once()
 
-    @patch("tkinter.Tk")
-    @patch("tkinter.filedialog.asksaveasfilename", return_value="C:\\Output\\archive.pst")
-    def test_tk_pick_save_file(self, mock_ask, mock_tk_cls):
-        mock_root = MagicMock()
-        mock_tk_cls.return_value = mock_root
-
-        res = file_picker._tk_pick_save_file(
-            title="Save",
-            default_ext=".pst",
-            filetypes=file_picker.PST_SAVE_FILETYPES,
-            initialfile="archive.pst",
-            initialdir=None,
-        )
+    def test_tk_pick_save_file(self):
+        mock_tk, mock_fd, mock_root = self._mock_tk_modules("asksaveasfilename", "C:\\Output\\archive.pst")
+        with patch.dict(sys.modules, {"tkinter": mock_tk, "tkinter.filedialog": mock_fd}):
+            res = file_picker._tk_pick_save_file(
+                title="Save",
+                default_ext=".pst",
+                filetypes=file_picker.PST_SAVE_FILETYPES,
+                initialfile="archive.pst",
+                initialdir=None,
+            )
         self.assertEqual(res, os.path.normpath("C:\\Output\\archive.pst"))
         mock_root.destroy.assert_called_once()
 

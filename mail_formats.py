@@ -24,6 +24,7 @@ import base64
 import bz2
 import csv
 import email
+import email.parser
 import email.utils
 import gzip
 import io
@@ -491,6 +492,97 @@ def extract_attachment_filename(part) -> Optional[str]:
     if fn:
         fn = decode_mime_words(fn).strip()
     return fn or None
+
+
+def count_message_attachments(msg_or_bytes) -> int:
+    """
+    Count non-body attachments and inline CID assets in a raw RFC 5322 byte buffer
+    or parsed email.message.Message. Uses an iterative MIME walk so deeply nested
+    structures cannot trigger RecursionError.
+    """
+    if not msg_or_bytes:
+        return 0
+
+    if isinstance(msg_or_bytes, (bytes, bytearray)):
+        raw = bytes(msg_or_bytes)
+        idx_crlf = raw.find(b"\r\n\r\n")
+        idx_lf = raw.find(b"\n\n")
+        cands = [i for i in (idx_crlf, idx_lf) if i != -1]
+        hdr_block = raw[: min(cands) if cands else min(len(raw), 16384)].lower()
+        if (
+            b"multipart/" not in hdr_block
+            and b"attachment" not in hdr_block
+            and b"pkcs7-mime" not in hdr_block
+            and b"x-pkcs7-mime" not in hdr_block
+            and b"text/calendar" not in hdr_block
+            and b"application/ics" not in hdr_block
+            and b"message/rfc822" not in hdr_block
+            and b"filename" not in hdr_block
+            and b"name=" not in hdr_block
+        ):
+            return 0
+        try:
+            msg = email.parser.BytesParser(policy=policy.compat32).parsebytes(raw)
+        except Exception:
+            return 0
+    else:
+        msg = msg_or_bytes
+
+    top_ctype = (msg.get_content_type() or "").lower()
+    is_opaque_smime = (
+        msg.get_content_maintype() != "multipart"
+        and ("pkcs7-mime" in top_ctype or "x-pkcs7-mime" in top_ctype)
+    )
+    if is_opaque_smime:
+        return 1
+
+    seen_html = False
+    seen_text = False
+    count = 0
+    stack = [msg]
+    while stack:
+        part = stack.pop()
+        if part.get_content_maintype() == "multipart":
+            payload = part.get_payload()
+            if isinstance(payload, list):
+                for sub in reversed(payload):
+                    if hasattr(sub, "get_content_maintype"):
+                        stack.append(sub)
+            continue
+
+        ctype = (part.get_content_type() or "").lower()
+        disp = safe_get_header(part, "Content-Disposition", "").lower()
+        cid = safe_get_header(part, "Content-ID", "").strip()
+        fn = extract_attachment_filename(part)
+
+        # Skip primary text/html and text/plain body parts when not explicit attachments
+        if not ("attachment" in disp or fn):
+            if ctype == "text/html" and not seen_html:
+                seen_html = True
+                continue
+            if ctype == "text/plain" and not seen_text:
+                seen_text = True
+                continue
+
+        is_rfc822 = (ctype == "message/rfc822")
+        is_calendar = ctype in ("text/calendar", "application/ics")
+        is_delivery_report = ctype in ("message/delivery-status", "message/disposition-notification")
+        is_sig = ctype in ("application/pgp-signature", "application/pkcs7-signature", "application/x-pkcs7-signature")
+        is_explicit_att = (
+            ("attachment" in disp)
+            or (fn is not None)
+            or is_rfc822
+            or is_calendar
+            or is_delivery_report
+            or is_sig
+        )
+        is_inline_asset = bool(cid) or (
+            "inline" in disp and ctype not in ("text/plain", "text/html")
+        )
+        if is_explicit_att or is_inline_asset:
+            count += 1
+
+    return count
 
 
 def extract_best_datetime(

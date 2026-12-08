@@ -1,0 +1,32 @@
+{
+  "name": "mail2mail",
+  "version": "2.3.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx server.ts",
+    "build": "vite build",
+    "start": "node server.ts",
+    "lint": "tsc --noEmit",
+    "test": "python3 -m unittest discover -s tests -v",
+    "test:ui-logic": "tsx --test src/utils/jmapLogParser.test.ts src/utils/jmapReportExport.test.ts src/utils/batchQueueParser.test.ts src/utils/batchRealtimeTelemetry.test.ts src/utils/batchQueueCsvExport.test.ts src/utils/localFileDrop.test.ts src/utils/tableSorting.test.ts src/utils/cliCommandBuilder.test.ts src/utils/interactiveCliBuilder.test.ts tests/server.test.ts"
+  },
+  "dependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/express": "^5.0.6",
+    "@types/node": "^26.6.11",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "express": "^5.3.0",
+    "jspdf": "^4.2.1",
+    "lucide-react": "^1.89.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "recharts": "^3.11.3",
+    "tailwindcss": "^4.3.5",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.2"
+  }
+}
