@@ -673,6 +673,85 @@ def build_job_command(job: Dict[str, Any], global_dry_run: bool = False) -> List
     return cmd
 
 
+class BatchLockedError(RuntimeError):
+    """Raised when another batch run already holds the lock for the same checkpoint."""
+
+
+class BatchRunLock:
+    """Exclusive, non-blocking OS file lock on ``<checkpoint>.lock``.
+
+    The lock is held through an open file handle (``fcntl.flock`` on POSIX,
+    ``msvcrt.locking`` on Windows), so the operating system releases it when the
+    holding process exits or crashes; a lock file left on disk never blocks a
+    later run. The file itself records who holds it, for the error message.
+    """
+
+    def __init__(self, checkpoint_path: str):
+        self.path = os.path.abspath(checkpoint_path) + ".lock"
+        self._fh: Optional[Any] = None
+
+    def acquire(self) -> None:
+        parent = os.path.dirname(self.path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        fh = open(self.path, "a+", encoding="utf-8")
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            holder = ""
+            try:
+                fh.seek(0)
+                holder = fh.read().strip()
+            except (OSError, ValueError):
+                pass
+            fh.close()
+            raise BatchLockedError(
+                "Another mail2mail batch run is already running with checkpoint "
+                f"{self.path[:-len('.lock')]} (lock file {self.path}"
+                + (f", held by {holder}" if holder else "")
+                + "). Wait for it to finish, or use a different checkpoint."
+            ) from None
+        fh.seek(0)
+        fh.truncate()
+        fh.write(f"pid {os.getpid()} since {_utc_now_iso()}\n")
+        fh.flush()
+        self._fh = fh
+
+    def release(self) -> None:
+        fh, self._fh = self._fh, None
+        if fh is None:
+            return
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
+            fh.close()
+
+    def __enter__(self) -> "BatchRunLock":
+        self.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.release()
+
+
 def _load_checkpoint(checkpoint_path: Optional[str]) -> Dict[str, Any]:
     if not checkpoint_path or not os.path.isfile(checkpoint_path):
         return {"completed_jobs": {}}
@@ -909,6 +988,55 @@ def run_batch(
 
     eff_checkpoint = checkpoint_path or plan["checkpoint"]
     eff_report = report_path or plan["report"]
+
+    # Two runs sharing a checkpoint would overwrite each other's entries and
+    # convert the same targets at once, so only one may run (R3a). Dry runs
+    # write neither, and runs without a checkpoint have nothing to share.
+    run_lock = BatchRunLock(eff_checkpoint) if (eff_checkpoint and not dry_run) else None
+    if run_lock is not None:
+        run_lock.acquire()
+    try:
+        return _execute_batch_plan(
+            plan=plan,
+            source_manifest_path=source_manifest_path,
+            on_error=on_error,
+            concurrency=concurrency,
+            eff_checkpoint=eff_checkpoint,
+            eff_report=eff_report,
+            dry_run=dry_run,
+            resume=resume,
+            only_jobs=only_jobs,
+            skip_jobs=skip_jobs,
+            validate_after_override=validate_after_override,
+            install_signal_handlers=install_signal_handlers,
+            show_progress=show_progress,
+            eta_history_path=eta_history_path,
+            use_eta_history=use_eta_history,
+        )
+    finally:
+        if run_lock is not None:
+            run_lock.release()
+
+
+def _execute_batch_plan(
+    *,
+    plan: Dict[str, Any],
+    source_manifest_path: Optional[str],
+    on_error: str,
+    concurrency: int,
+    eff_checkpoint: Optional[str],
+    eff_report: Optional[str],
+    dry_run: bool,
+    resume: bool,
+    only_jobs: Optional[List[str]],
+    skip_jobs: Optional[List[str]],
+    validate_after_override: Optional[bool],
+    install_signal_handlers: bool,
+    show_progress: bool,
+    eta_history_path: Optional[str],
+    use_eta_history: bool,
+) -> Dict[str, Any]:
+    """Run a validated plan. Called by run_batch while it holds the checkpoint lock."""
     # The checkpoint is always loaded so that a run without --resume (or with
     # --only/--skip) keeps the entries of jobs it does not touch. Entries are
     # only used to skip jobs when resuming.
@@ -1894,7 +2022,7 @@ def main(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> None:
             eta_history_path=args.eta_history,
             use_eta_history=not args.no_eta_history,
         )
-    except (FileNotFoundError, ManifestValidationError) as exc:
+    except (FileNotFoundError, ManifestValidationError, BatchLockedError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(2)
     except Exception as exc:

@@ -29,7 +29,7 @@ checkpoint. With `--resume`, jobs whose entry says `succeeded` are reported as
 | 4 | `--resume` skipped a job even when its source or target had changed in the manifest | Medium | Fixed here |
 | 5 | An unreadable checkpoint was silently ignored on `--resume` | Low | Fixed here (warning) |
 | 6 | Re-running a job into an existing EML directory or append-mode mbox duplicates messages | High | R3c |
-| 7 | Two batch processes on the same checkpoint lose each other's entries; nothing prevents concurrent runs | Medium | R3a |
+| 7 | Two batch processes on the same checkpoint lose each other's entries; nothing prevents concurrent runs | Medium | Fixed in R3a |
 | 8 | Two jobs in one manifest may share a target and run at the same time | Medium | R3b |
 | 9 | SIGTERM to the batch does not reach running child jobs; the drain waits up to `timeout_sec` | Medium | R3d (not run) |
 | 10 | Partial jobs (exit 3) count as plain successes in the summary, exit code and resume | Low | R3e |
@@ -123,6 +123,11 @@ Observed: two `run_batch` calls in parallel threads on one checkpoint, one with
 `--only a1,a2` and one with `--only b1`; all three jobs succeeded, the checkpoint holds
 `['a1', 'a2']`. Two processes on the same manifest would also convert the same targets at
 once. The `pst_lock` (line 750) serialises PST jobs only within one process.
+
+Fixed in R3a: a live run takes an exclusive OS lock on `<checkpoint>.lock`; a second run
+on the same checkpoint stops with exit code 2 before reading the checkpoint or starting a
+job. Dry runs and runs without a checkpoint take no lock, so two runs with different
+checkpoints (or none) can still write the same targets.
 
 ## 8. Shared targets within one manifest (Medium, R3b)
 
