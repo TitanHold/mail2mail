@@ -69,7 +69,7 @@ worked one per pull request, by people or by scheduled Claude runs.
   After: F1.
 - [x] F8 Zip and `.olm` archives: a member that fails to read or decompress, or a
   nested mailbox that fails to parse, is reported instead of skipped. After: F1.
-- [ ] F9 PST writer: failures setting read state, flags, sent date or the target
+- [x] F9 PST writer: failures setting read state, flags, sent date or the target
   folder are reported as DEGRADED. After: F4.
 - [x] F10 PST reader: folders, messages and attachments that fail to read are
   reported instead of skipped. After: F1.
