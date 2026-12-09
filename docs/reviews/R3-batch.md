@@ -137,6 +137,11 @@ between them, both converters write the file at the same time. Several jobs appe
 one mbox is a legitimate use, so the fix is to require a dependency chain between jobs
 that share a target rather than to forbid it.
 
+Fixed in R3b: validation now rejects two enabled jobs whose targets resolve to the same
+path unless one depends on the other, directly or through other jobs. Disabled jobs are
+ignored. Overlapping but different paths (an EML directory and a file inside it) are not
+checked.
+
 ## 9. Interruption does not reach child jobs (Medium, R3d, read only)
 
 Jobs run through `subprocess.run(..., timeout=timeout_sec)` (lines 739-744). The batch

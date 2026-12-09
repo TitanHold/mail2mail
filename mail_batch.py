@@ -440,6 +440,8 @@ def normalize_and_validate_manifest(
     cycle = _detect_dependency_cycle(dep_map)
     if cycle:
         errors.append(f"Circular dependency detected in batch jobs: {' -> '.join(cycle)}")
+    else:
+        errors.extend(_unordered_shared_target_errors(normalized_jobs, dep_map))
 
     # Optional pre-flight source existence check (skip jobs whose source is produced by a dependency)
     if check_sources_exist:
@@ -544,6 +546,55 @@ def _validate_job_options(
                 opts[path_key] = _validate_safe_path(opts[path_key], f"{job_id}.{path_key}", base_dir)
             except ValueError as exc:
                 errors.append(str(exc))
+
+
+def _target_key(path: str) -> str:
+    """Comparison key for a target path, so different spellings of one path match."""
+    return os.path.normcase(os.path.normpath(os.path.abspath(path)))
+
+
+def _unordered_shared_target_errors(
+    jobs: List[Dict[str, Any]], dep_map: Dict[str, List[str]]
+) -> List[str]:
+    """
+    Jobs that write the same target must be ordered by depends_on (directly or
+    through other jobs); otherwise, with concurrency > 1, they can write it at the
+    same time (R3b, docs/reviews/R3-batch.md finding 8). Disabled jobs never run
+    and are ignored. Assumes dep_map has no cycles.
+    """
+    ancestors_cache: Dict[str, Set[str]] = {}
+
+    def ancestors(jid: str) -> Set[str]:
+        if jid in ancestors_cache:
+            return ancestors_cache[jid]
+        found: Set[str] = set()
+        pending = list(dep_map.get(jid, []))
+        while pending:
+            dep = pending.pop()
+            if dep in found or dep not in dep_map:
+                continue
+            found.add(dep)
+            pending.extend(dep_map[dep])
+        ancestors_cache[jid] = found
+        return found
+
+    by_target: Dict[str, List[Dict[str, Any]]] = {}
+    for j in jobs:
+        if j["enabled"]:
+            by_target.setdefault(_target_key(j["target"]), []).append(j)
+
+    errors: List[str] = []
+    for group in by_target.values():
+        for i, first in enumerate(group):
+            for second in group[i + 1:]:
+                a, b = first["id"], second["id"]
+                if a in ancestors(b) or b in ancestors(a):
+                    continue
+                errors.append(
+                    f"Jobs '{a}' and '{b}' both write {first['target']} but neither depends on "
+                    f"the other; add depends_on so they run one after the other."
+                )
+    return errors
 
 
 def _detect_dependency_cycle(dep_map: Dict[str, List[str]]) -> Optional[List[str]]:
