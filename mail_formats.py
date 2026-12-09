@@ -21,6 +21,7 @@ Supports reading and streaming messages with folder hierarchy and status flags f
 from __future__ import annotations
 
 import base64
+import codecs
 import bz2
 import csv
 import email
@@ -1291,7 +1292,40 @@ class _Ole2Reader:
         return self._read_sector_chain(start, size)
 
 
-def _get_msg_prop_str(ole: _Ole2Reader, prefix: str, prop_id_hex: str) -> str:
+# Windows code page numbers whose Python codec name is not simply "cp<N>".
+_WINDOWS_CODEPAGE_CODECS = {
+    65001: "utf-8", 65000: "utf-7", 20127: "ascii", 20866: "koi8_r", 21866: "koi8_u",
+    50220: "iso2022_jp", 50221: "iso2022_jp", 50222: "iso2022_jp", 51932: "euc_jp",
+    51949: "euc_kr", 54936: "gb18030", 52936: "hz", 1200: "utf-16-le", 1201: "utf-16-be",
+    **{28590 + n: f"iso8859_{n}" for n in range(1, 16)},
+}
+
+
+def _codec_for_windows_codepage(codepage: Optional[int]) -> Optional[str]:
+    """Python codec for a Windows code page number, or None if unknown."""
+    if not codepage:
+        return None
+    name = _WINDOWS_CODEPAGE_CODECS.get(codepage, f"cp{codepage}")
+    try:
+        codecs.lookup(name)
+        return name
+    except LookupError:
+        return None
+
+
+def _msg_string8_codec(fixed_props: Dict[int, int]) -> Optional[str]:
+    """
+    Codec for 8-bit (PT_STRING8, 001E) properties of a message: PR_MESSAGE_CODEPAGE
+    (0x3FFD), else PR_INTERNET_CPID (0x3FDE). None when neither names a known code page.
+    """
+    for tag in (0x3FFD0003, 0x3FDE0003):
+        codec = _codec_for_windows_codepage(fixed_props.get(tag, 0) & 0xFFFFFFFF)
+        if codec:
+            return codec
+    return None
+
+
+def _get_msg_prop_str(ole: _Ole2Reader, prefix: str, prop_id_hex: str, codec: Optional[str] = None) -> str:
     base = f"{prefix}/__substg1.0_{prop_id_hex.upper()}" if prefix else f"__substg1.0_{prop_id_hex.upper()}"
     for p in ole.streams:
         p_up = p.upper()
@@ -1300,6 +1334,8 @@ def _get_msg_prop_str(ole: _Ole2Reader, prefix: str, prop_id_hex: str) -> str:
             return raw.decode("utf-16-le", errors="replace").rstrip("\x00")
         if p_up == f"{base.upper()}001E":
             raw = ole.read_stream(p)
+            if codec:
+                return raw.decode(codec, errors="replace").rstrip("\x00")
             try:
                 return raw.decode("utf-8").rstrip("\x00")
             except UnicodeDecodeError:
@@ -1387,6 +1423,7 @@ def _build_msg_from_ole(ole: _Ole2Reader, prefix: str, depth: int = 0) -> Tuple[
     ("" for the top-level message, or an embedded message's __substg1.0_3701000D storage).
     """
     fixed_props = _parse_msg_fixed_props(ole, prefix)
+    codec = _msg_string8_codec(fixed_props)  # for 8-bit string properties
 
     msg_flags = fixed_props.get(0x0E070003, 0x01) & 0xFFFFFFFF
     flag_status = fixed_props.get(0x10900003, 0) & 0xFFFFFFFF
@@ -1400,10 +1437,10 @@ def _build_msg_from_ole(ole: _Ole2Reader, prefix: str, depth: int = 0) -> Tuple[
         is_deleted=False,
     )
 
-    transport_headers = _get_msg_prop_str(ole, prefix, "007D")
-    subject = _get_msg_prop_str(ole, prefix, "0037")
-    body_text = _get_msg_prop_str(ole, prefix, "1000")
-    body_html = _get_msg_prop_str(ole, prefix, "1013")
+    transport_headers = _get_msg_prop_str(ole, prefix, "007D", codec)
+    subject = _get_msg_prop_str(ole, prefix, "0037", codec)
+    body_text = _get_msg_prop_str(ole, prefix, "1000", codec)
+    body_html = _get_msg_prop_str(ole, prefix, "1013", codec)
     if not body_html:
         html_bin = _get_msg_prop_bin(ole, prefix, "1013")
         if html_bin:
@@ -1425,14 +1462,14 @@ def _build_msg_from_ole(ole: _Ole2Reader, prefix: str, depth: int = 0) -> Tuple[
             elif kind == "text" and not body_text and not body_html:
                 body_text = rtf_body
 
-    sender_name = _get_msg_prop_str(ole, prefix, "0C1A") or _get_msg_prop_str(ole, prefix, "0042")
+    sender_name = _get_msg_prop_str(ole, prefix, "0C1A", codec) or _get_msg_prop_str(ole, prefix, "0042", codec)
     sender_email = (
-        _get_msg_prop_str(ole, prefix, "5D01")
-        or _get_msg_prop_str(ole, prefix, "0C1F")
-        or _get_msg_prop_str(ole, prefix, "5D02")
-        or _get_msg_prop_str(ole, prefix, "0065")
+        _get_msg_prop_str(ole, prefix, "5D01", codec)
+        or _get_msg_prop_str(ole, prefix, "0C1F", codec)
+        or _get_msg_prop_str(ole, prefix, "5D02", codec)
+        or _get_msg_prop_str(ole, prefix, "0065", codec)
     )
-    msg_id = _get_msg_prop_str(ole, prefix, "1035")
+    msg_id = _get_msg_prop_str(ole, prefix, "1035", codec)
 
     recip_storages = _msg_child_storages(ole, prefix, "__recip_version1.0_#")
     to_list: List[str] = []
@@ -1441,8 +1478,8 @@ def _build_msg_from_ole(ole: _Ole2Reader, prefix: str, depth: int = 0) -> Tuple[
     for r_prefix in recip_storages:
         r_props = _parse_msg_fixed_props(ole, r_prefix)
         r_type = r_props.get(0x0C150003, 1) & 0xFFFFFFFF
-        r_name = _get_msg_prop_str(ole, r_prefix, "3001")
-        r_email = _get_msg_prop_str(ole, r_prefix, "39FE") or _get_msg_prop_str(ole, r_prefix, "3003")
+        r_name = _get_msg_prop_str(ole, r_prefix, "3001", codec)
+        r_email = _get_msg_prop_str(ole, r_prefix, "39FE", codec) or _get_msg_prop_str(ole, r_prefix, "3003", codec)
         formatted = email.utils.formataddr((r_name, r_email)) if r_email else r_name
         if not formatted:
             continue
@@ -1454,15 +1491,15 @@ def _build_msg_from_ole(ole: _Ole2Reader, prefix: str, depth: int = 0) -> Tuple[
             to_list.append(formatted)
 
     if not to_list:
-        disp_to = _get_msg_prop_str(ole, prefix, "0E04")
+        disp_to = _get_msg_prop_str(ole, prefix, "0E04", codec)
         if disp_to:
             to_list = [disp_to]
     if not cc_list:
-        disp_cc = _get_msg_prop_str(ole, prefix, "0E03")
+        disp_cc = _get_msg_prop_str(ole, prefix, "0E03", codec)
         if disp_cc:
             cc_list = [disp_cc]
     if not bcc_list:
-        disp_bcc = _get_msg_prop_str(ole, prefix, "0E02")
+        disp_bcc = _get_msg_prop_str(ole, prefix, "0E02", codec)
         if disp_bcc:
             bcc_list = [disp_bcc]
 
@@ -1524,7 +1561,7 @@ def _build_msg_from_ole(ole: _Ole2Reader, prefix: str, depth: int = 0) -> Tuple[
     # Threading and reply routing: PR_IN_REPLY_TO_ID / PR_INTERNET_REFERENCES, falling
     # back to the original transport headers (which also carry Reply-To).
     for hdr_name, prop_hex in (("In-Reply-To", "1042"), ("References", "1039"), ("Reply-To", None)):
-        val = _get_msg_prop_str(ole, prefix, prop_hex) if prop_hex else ""
+        val = _get_msg_prop_str(ole, prefix, prop_hex, codec) if prop_hex else ""
         if not val and transport_headers:
             m_hdr = re.search(
                 rf"(?im)^{re.escape(hdr_name)}[ \t]*:[ \t]*([^\r\n]*(?:\r?\n[ \t][^\r\n]*)*)",
@@ -1559,10 +1596,10 @@ def _build_msg_from_ole(ole: _Ole2Reader, prefix: str, depth: int = 0) -> Tuple[
             inner_msg, _inner_flags = _build_msg_from_ole(ole, embedded_prefix, depth + 1)
             del inner_msg["X-Mozilla-Status"]
             inner_name = _sanitize_header_value(
-                _get_msg_prop_str(ole, a_prefix, "3707")
-                or _get_msg_prop_str(ole, a_prefix, "3704")
-                or _get_msg_prop_str(ole, a_prefix, "3001")
-                or _get_msg_prop_str(ole, embedded_prefix, "0037")
+                _get_msg_prop_str(ole, a_prefix, "3707", codec)
+                or _get_msg_prop_str(ole, a_prefix, "3704", codec)
+                or _get_msg_prop_str(ole, a_prefix, "3001", codec)
+                or _get_msg_prop_str(ole, embedded_prefix, "0037", codec)
                 or "attached message"
             ) or "attached message"
             if not inner_name.lower().endswith(".eml"):
@@ -1573,18 +1610,18 @@ def _build_msg_from_ole(ole: _Ole2Reader, prefix: str, depth: int = 0) -> Tuple[
         if not att_data:
             continue
         att_name = _sanitize_header_value(
-            _get_msg_prop_str(ole, a_prefix, "3707")
-            or _get_msg_prop_str(ole, a_prefix, "3704")
+            _get_msg_prop_str(ole, a_prefix, "3707", codec)
+            or _get_msg_prop_str(ole, a_prefix, "3704", codec)
             or "attachment.bin"
         ) or "attachment.bin"
-        att_mime = _sanitize_header_value(_get_msg_prop_str(ole, a_prefix, "370E"))
+        att_mime = _sanitize_header_value(_get_msg_prop_str(ole, a_prefix, "370E", codec))
         if not att_mime or "/" not in att_mime:
             guessed, _ = mimetypes.guess_type(att_name)
             att_mime = guessed or "application/octet-stream"
         maintype, subtype = (_sanitize_header_value(p) for p in att_mime.split("/", 1))
         if not maintype or not subtype:
             maintype, subtype = "application", "octet-stream"
-        att_cid = _sanitize_header_value(_get_msg_prop_str(ole, a_prefix, "3712")).strip("<>")
+        att_cid = _sanitize_header_value(_get_msg_prop_str(ole, a_prefix, "3712", codec)).strip("<>")
         if att_cid:
             msg.add_attachment(
                 att_data,

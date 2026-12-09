@@ -108,7 +108,7 @@ worked one per pull request, by people or by scheduled Claude runs.
 
 ### Converter fixes that do not need the corpus
 
-- [ ] M1 `.msg` reader: decode 8-bit (`001E`) string properties with the
+- [x] M1 `.msg` reader: decode 8-bit (`001E`) string properties with the
   message's code page (`PR_INTERNET_CPID`, `PR_MESSAGE_CODEPAGE`) instead of
   guessing UTF-8 then cp1252.
 - [ ] M2 mbox reader: honour `Content-Length` headers in mboxcl2 files.
