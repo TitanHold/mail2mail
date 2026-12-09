@@ -349,13 +349,26 @@ export function sanitizeTelemetryEvent(
   return { ok: true, event: sanitized };
 }
 
+/** Read-only JMAP methods: RFC 8620 standard read methods and Core/echo. */
+export function isReadOnlyJmapMethod(methodName: string): boolean {
+  if (methodName === 'Core/echo') return true;
+  const slash = methodName.indexOf('/');
+  if (slash <= 0) return false;
+  const verb = methodName.slice(slash + 1);
+  return verb === 'get' || verb === 'query' || verb === 'changes' || verb === 'queryChanges';
+}
+
 export function validateJmapMethodCalls(
-  methodCalls: unknown
-): { ok: true; calls: Array<[string, Record<string, unknown>, string]> } | { ok: false; error: string } {
+  methodCalls: unknown,
+  options: { allowWrites?: boolean } = {}
+):
+  | { ok: true; calls: Array<[string, Record<string, unknown>, string]> }
+  | { ok: false; error: string; status: 400 | 403 } {
   if (!Array.isArray(methodCalls) || methodCalls.length === 0 || methodCalls.length > 64) {
     return {
       ok: false,
       error: 'methodCalls must be a non-empty array of RFC 8620 method call tuples (max 64).',
+      status: 400,
     };
   }
 
@@ -365,6 +378,7 @@ export function validateJmapMethodCalls(
       return {
         ok: false,
         error: 'Each JMAP methodCall must be a 3-element tuple: [methodName, args, callId].',
+        status: 400,
       };
     }
     const [methodName, args, callId] = item;
@@ -381,6 +395,16 @@ export function validateJmapMethodCalls(
       return {
         ok: false,
         error: 'Invalid JMAP methodCall tuple: check method name, arguments object, and call ID.',
+        status: 400,
+      };
+    }
+    if (!options.allowWrites && !isReadOnlyJmapMethod(methodName)) {
+      return {
+        ok: false,
+        error:
+          `JMAP method ${methodName} is not allowed: the proxy is read-only. ` +
+          'Set MAIL2MAIL_JMAP_ALLOW_WRITES=1 to allow methods that change mail.',
+        status: 403,
       };
     }
     validated.push([methodName, args as Record<string, unknown>, callId]);
