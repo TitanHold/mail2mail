@@ -49,7 +49,7 @@ from mail_formats import (
     update_status_headers,
     win_long_path,
 )
-from mail_audit import AuditLogger, AuditRecord, compute_sha256, perform_dry_run
+from mail_audit import AuditLogger, AuditRecord, compare_message_content, compute_sha256, perform_dry_run
 from mail_filter import DateFilter, FolderFilter, MigrationState, parse_size_bytes
 from mail_progress import CliProgressTracker, ThroughputHistoryStore, estimate_workload
 from mail_shutdown import ShutdownController
@@ -160,6 +160,7 @@ def export_to_eml(
     skipped_date = 0
     skipped_deleted = 0
     failed = 0
+    degraded = 0
     total_bytes = 0
     started = time.time()
     i = 0
@@ -435,10 +436,16 @@ def export_to_eml(
                 dir_counts[dest_dir] = c + 1
                 dir_bytes[dest_dir] = b + size
                 exported += 1
+                degraded_reason = compare_message_content(raw, out_bytes)
+                if degraded_reason:
+                    degraded += 1
+                    if logger:
+                        logger.warn(f"Content changed while converting {rec.source_name}: {degraded_reason}")
                 if logger and logger.audit_log_path:
                     logger.record_message(AuditRecord(
                         timestamp=datetime.now(timezone.utc).isoformat(),
-                        status="SUCCESS",
+                        status="DEGRADED" if degraded_reason else "SUCCESS",
+                        notes=degraded_reason or "",
                         source_file=rec.source_name,
                         source_folder=folder_display,
                         target_location=dest_path,
@@ -513,6 +520,7 @@ def export_to_eml(
     is_halted = bool(controller and controller.is_interrupted)
     if logger:
         logger.print_reconciliation_summary(
+            degraded=degraded,
             source=src_path,
             target=out_root,
             start_time=started,

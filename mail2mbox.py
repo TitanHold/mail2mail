@@ -53,7 +53,7 @@ from mail_formats import (
     sanitize_name,
     win_long_path,
 )
-from mail_audit import AuditLogger, AuditRecord, compute_sha256, perform_dry_run
+from mail_audit import AuditLogger, AuditRecord, compare_message_content, compute_sha256, mboxrd_entry_to_message, perform_dry_run
 from mail_filter import DateFilter, FolderFilter, MigrationState, parse_size_bytes
 from mail_progress import CliProgressTracker, ThroughputHistoryStore, estimate_workload
 from mail_shutdown import ShutdownController
@@ -364,6 +364,7 @@ def export_to_mbox(
     skipped_folder = 0
     skipped_state = 0
     failed = 0
+    degraded = 0
     total_bytes = 0
     started = time.time()
     idx = 0
@@ -632,10 +633,16 @@ def export_to_mbox(
                 actual_dest = pool.write_entry(dest_mbox, entry_bytes)
                 written += 1
                 total_bytes += len(entry_bytes)
+                degraded_reason = compare_message_content(raw_bytes, mboxrd_entry_to_message(entry_bytes))
+                if degraded_reason:
+                    degraded += 1
+                    if logger:
+                        logger.warn(f"Content changed while converting {rec.source_name}: {degraded_reason}")
                 if logger and logger.audit_log_path:
                     logger.record_message(AuditRecord(
                         timestamp=datetime.now(timezone.utc).isoformat(),
-                        status="SUCCESS",
+                        status="DEGRADED" if degraded_reason else "SUCCESS",
+                        notes=degraded_reason or "",
                         source_file=rec.source_name,
                         source_folder=folder_display,
                         target_location=actual_dest,
@@ -710,6 +717,7 @@ def export_to_mbox(
     is_halted = bool(controller and controller.is_interrupted)
     if logger:
         logger.print_reconciliation_summary(
+            degraded=degraded,
             source=src_path,
             target=target_path,
             start_time=started,
