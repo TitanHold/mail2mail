@@ -93,7 +93,7 @@ worked one per pull request, by people or by scheduled Claude runs.
   cancel out. See `docs/reviews/R2-validate.md`.
 - [x] R3 Review `mail_batch.py`: resume after a crash, running twice, concurrent
   runs, partial failure. See `docs/reviews/R3-batch.md`. PR #30.
-- [ ] R3a Batch: refuse a second `mail2mail batch` run on the same checkpoint while one
+- [x] R3a Batch: refuse a second `mail2mail batch` run on the same checkpoint while one
   is running (lock file), so concurrent runs cannot overwrite each other's checkpoint
   entries or targets. See `docs/reviews/R3-batch.md` finding 7.
 - [ ] R3b Batch manifest validation: jobs that share a target must be ordered by
