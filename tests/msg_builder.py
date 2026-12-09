@@ -67,12 +67,13 @@ def file_attachment(name: str, data: bytes, mime: Optional[str] = None) -> Tree:
 
 def message(
     subject: str,
-    body: str,
+    body: Optional[str],
     sender: str = "alice@example.com",
     recipients: Optional[List[Tree]] = None,
     attachments: Optional[List[Tree]] = None,
     extra_str_props: Optional[Dict[int, str]] = None,
     embedded: bool = False,
+    rtf: Optional[bytes] = None,
 ) -> Tree:
     """Message storage (top-level when embedded=False, else an embedded message object)."""
     recipients = recipients or []
@@ -87,11 +88,15 @@ def message(
     tree: Tree = dict([
         ("__properties_version1.0", fixed),
         str_prop(0x0037, subject),
-        str_prop(0x1000, body),
+        str_prop(0x1000, body or ""),
         str_prop(0x5D01, sender),
     ])
     for prop_id, value in (extra_str_props or {}).items():
         tree.update([str_prop(prop_id, value)])
+    if rtf is not None:
+        tree.update([rtf_body(rtf)])
+        if body is None:
+            del tree[str_prop(0x1000, "")[0]]
     for i, r in enumerate(recipients):
         tree[f"__recip_version1.0_#{i:08X}"] = r
     for i, a in enumerate(attachments):
@@ -184,3 +189,32 @@ def build_cfb(root: Tree) -> bytes:
         struct.pack_into("<I", hdr, 76 + i * 4, i if i < fat_secs else FREESECT)
 
     return bytes(hdr) + struct.pack(f"<{len(fat)}I", *fat) + bytes(body)
+
+
+def compress_rtf(rtf: bytes) -> bytes:
+    """
+    Encode `rtf` as a valid [MS-OXRTFCP] LZFu stream using literal runs only,
+    terminated by the end-of-stream reference, with a correct CRC.
+    """
+    from mail_rtf import compute_rtf_crc
+
+    tokens: List[bytes] = [bytes([b]) for b in rtf]
+    write_pos = (207 + len(rtf)) & 0xFFF
+    tokens.append(struct.pack(">H", write_pos << 4))  # end marker (offset == write position)
+    body = bytearray()
+    for i in range(0, len(tokens), 8):
+        run = tokens[i : i + 8]
+        control = 0
+        for bit, tok in enumerate(run):
+            if len(tok) == 2:
+                control |= 1 << bit
+        body.append(control)
+        for tok in run:
+            body += tok
+    header = struct.pack("<IIII", len(body) + 12, len(rtf), 0x75465A4C, compute_rtf_crc(bytes(body)))
+    return header + bytes(body)
+
+
+def rtf_body(rtf: bytes) -> Tuple[str, bytes]:
+    """PR_RTF_COMPRESSED (1009) property stream entry."""
+    return "__substg1.0_10090102", compress_rtf(rtf)
