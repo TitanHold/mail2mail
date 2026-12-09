@@ -85,7 +85,7 @@ worked one per pull request, by people or by scheduled Claude runs.
   See `docs/reviews/R1-server-security.md`.
 - [ ] R1b JMAP proxy allows only read methods (`*/get`, `*/query`, `*/changes`,
   `*/queryChanges`) unless an explicit option enables writes.
-- [ ] R1c Run `npm run test:ui-logic` (server and `src/utils` tests) in CI.
+- [x] R1c Run `npm run test:ui-logic` (server and `src/utils` tests) in CI.
 - [ ] R2 Review `mail_validate.py`: does it check against the format
   specifications or only against mail2mail's own output?
 - [ ] R3 Review `mail_batch.py`: resume after a crash, running twice, concurrent
