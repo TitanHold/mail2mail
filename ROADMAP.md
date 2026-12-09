@@ -1,0 +1,100 @@
+# mail2mail roadmap queue
+
+Work queue for the plan to make mail2mail's fidelity claims provable. Items are
+worked one per pull request, by people or by scheduled Claude runs.
+
+## How to pick and do an item
+
+1. Start from the latest `main`.
+2. List open pull requests. An item is **taken** if an open PR's branch starts
+   with `roadmap/<ID>-`.
+3. Pick the first item, top to bottom, that is unticked, not taken, not marked
+   **needs corpus** or **owner**, and whose **after** items are all ticked.
+4. Branch `roadmap/<ID>-<short-slug>` from `main`. Keep the change to that item
+   only, under about 1,000 changed lines.
+5. A behaviour change needs a test that fails before it and passes after it. A
+   review item produces a report in `docs/reviews/` plus fixes only for clear,
+   small, tested defects; anything bigger becomes a new item in this file.
+6. Run the full test suite. Tick the item in this file in the same PR, with the
+   PR number added once known.
+7. Open the PR against `main`. Never push to `main`, never merge, never delete
+   branches.
+8. If an item cannot be finished, open no PR for partial work; add a one-line
+   **blocked:** note under the item in a PR that changes only this file.
+
+## Owner tasks (not for scheduled runs)
+
+- [ ] O1 Turn on branch protection for `main` with CI required.
+- [ ] O2 Turn on Settings, General, "Automatically delete head branches".
+- [ ] O3 Build the real-world corpus (plan Phase 0) in a private repository.
+- [ ] O4 Decide whether MH, MMDF and Babyl stay supported or become best effort.
+- [ ] O5 Decide whether the TypeScript dashboard stays in this repository.
+
+## Queue
+
+### Start now
+
+- [ ] S1 RTF plain-text bodies keep hyperlink display text. `mail_rtf.py` skips
+  the whole `\field` group, losing `\fldrslt` text such as "click here". Keep the
+  result text, drop the instruction.
+- [ ] S2 Flaky Windows CI test for ETA history. In PR #9.
+
+### Fail loudly (plan Phase 2)
+
+- [ ] F1 Inventory every broad `except Exception` in `mail_formats.py`,
+  `mail_rtf.py`, `mail2eml.py`, `mail2mbox.py` and `mail2pst.py` into
+  `docs/error-handling.md`, each with a decision: handle, report, or keep with a
+  reason. Code changes come in later items.
+- [ ] F2 `.msg` reader: a message that fails to parse is reported as FAILED in
+  the audit with the error, instead of an empty message. After: F1.
+- [ ] F3 `.olm` reader: an XML file that fails to parse is reported in the audit
+  instead of skipped silently. After: F1.
+- [ ] F4 Audit DEGRADED status: compare body parts, attachment count and total
+  attachment bytes between each source message and its output; a mismatch is
+  DEGRADED with a reason, counted separately in the summary.
+- [ ] F5 Exit non-zero when any message is FAILED or DEGRADED, unless
+  `--allow-partial` is passed. After: F4.
+- [ ] F6 Warn when a source yields no messages.
+
+### Review the 8 December additions (plan Phase 4)
+
+- [ ] R1 Security review of `server.ts`, `serverAuth.ts` and
+  `serverJmapSecurity.ts`: what listens where, authentication, file access
+  scope, credential storage.
+- [ ] R2 Review `mail_validate.py`: does it check against the format
+  specifications or only against mail2mail's own output?
+- [ ] R3 Review `mail_batch.py`: resume after a crash, running twice, concurrent
+  runs, partial failure.
+- [ ] R4 Review `mail_csv_export.py` and `jmap_logger.py`: formula injection,
+  personal data in logs, file permissions.
+- [ ] R5 Review `mail_progress.py`: ETA history file growth and concurrent
+  writers.
+- [ ] R6 Report on the TypeScript dashboard (`src/`) to inform O5. Report only.
+
+### Guardrails and claims (plan Phases 5 and 6)
+
+- [ ] Z1 Weekly scheduled fuzz workflow (Hypothesis) for the mbox, `.msg`,
+  `.olm` and RTF parsers; a crash or hang fails the job.
+- [ ] Z2 Measure line coverage for the converter modules in CI and publish it in
+  the job summary.
+- [ ] C1 Set the classifier to `Development Status :: 4 - Beta`, replace
+  "100% RFC compliance" and "zero data loss" in the README with what the tests
+  show, and add a Known limitations section.
+
+### Converter fixes that do not need the corpus
+
+- [ ] M1 `.msg` reader: decode 8-bit (`001E`) string properties with the
+  message's code page (`PR_INTERNET_CPID`, `PR_MESSAGE_CODEPAGE`) instead of
+  guessing UTF-8 then cp1252.
+- [ ] M2 mbox reader: honour `Content-Length` headers in mboxcl2 files.
+
+### Needs corpus (plan Phases 1 and 3)
+
+- [ ] K1 Corpus runner in CI: structural comparison against manifests, round
+  trips, DKIM checks, pypff read-back. **needs corpus**
+- [ ] K2 `.olm` reader: settle HTML unescaping, body whitespace trimming and
+  replied/forwarded flags against real exports. **needs corpus**
+- [ ] K3 `.msg` reader: confirm recipient property order, S/MIME and meeting
+  invites against real exports. **needs corpus**
+- [ ] K4 Gmail Takeout label routing against a real export. **needs corpus**
+- [ ] K5 Apple Mail `.partial.emlx` reassembly against real files. **needs corpus**
