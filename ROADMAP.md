@@ -51,7 +51,7 @@ worked one per pull request, by people or by scheduled Claude runs.
   `mail_rtf.py`, `mail2eml.py`, `mail2mbox.py` and `mail2pst.py` into
   `docs/error-handling.md`, each with a decision: handle, report, or keep with a
   reason. Code changes come in later items.
-- [ ] F2 `.msg` reader: a message that fails to parse is reported as FAILED in
+- [x] F2 `.msg` reader: a message that fails to parse is reported as FAILED in
   the audit with the error, instead of an empty message. After: F1.
 - [ ] F3 `.olm` reader: an XML file that fails to parse is reported in the audit
   instead of skipped silently. After: F1.
