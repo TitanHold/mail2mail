@@ -43,7 +43,7 @@ worked one per pull request, by people or by scheduled Claude runs.
 - [x] S1 RTF plain-text bodies keep hyperlink display text. `mail_rtf.py` skips
   the whole `\field` group, losing `\fldrslt` text such as "click here". Keep the
   result text, drop the instruction.
-- [ ] S2 Flaky Windows CI test for ETA history. In PR #9.
+- [x] S2 Flaky Windows CI test for ETA history (clock resolution). PR #9.
 
 ### Fail loudly (plan Phase 2)
 
@@ -60,7 +60,7 @@ worked one per pull request, by people or by scheduled Claude runs.
   DEGRADED with a reason, counted separately in the summary.
 - [ ] F5 Exit non-zero when any message is FAILED or DEGRADED, unless
   `--allow-partial` is passed. After: F4.
-- [ ] F6 Warn when a source yields no messages.
+- [x] F6 Warn when a source yields no messages.
 - [ ] F7 Damaged archives: an error part-way through a `.gz`, `.bz2`, `.xz`,
   `.zip`, `.olm` or `.tar` source is reported in the audit with how many messages
   were read, and never falls through to other format branches or the raw-bytes
