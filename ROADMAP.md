@@ -6,6 +6,12 @@ worked one per pull request, by people or by scheduled Claude runs.
 ## How to pick and do an item
 
 1. Start from the latest `main`.
+   - **Repair first.** If an open pull request whose branch starts with `roadmap/`
+     cannot merge cleanly into `main` (GitHub reports `mergeable: false`), fix that
+     one instead of picking new work: check out its branch, merge `main` into it,
+     resolve the conflicts (in `ROADMAP.md`, keep every item and every tick from
+     both sides), run the full test suite, push, comment on the pull request with
+     what was resolved, and stop.
 2. List open pull requests. An item is **taken** if an open PR's branch starts
    with `roadmap/<ID>-`.
 3. Pick the first item, top to bottom, that is unticked, not taken, not marked
