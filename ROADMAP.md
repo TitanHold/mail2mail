@@ -91,8 +91,21 @@ worked one per pull request, by people or by scheduled Claude runs.
 - [x] R2a `validate --source`: reconcile mbox, Maildir and EML with an independent reader
   (Python's `mailbox` / `email` packages) instead of mail2mail's own, so reader bugs do not
   cancel out. See `docs/reviews/R2-validate.md`.
-- [ ] R3 Review `mail_batch.py`: resume after a crash, running twice, concurrent
-  runs, partial failure.
+- [x] R3 Review `mail_batch.py`: resume after a crash, running twice, concurrent
+  runs, partial failure. See `docs/reviews/R3-batch.md`. PR #30.
+- [ ] R3a Batch: refuse a second `mail2mail batch` run on the same checkpoint while one
+  is running (lock file), so concurrent runs cannot overwrite each other's checkpoint
+  entries or targets. See `docs/reviews/R3-batch.md` finding 7.
+- [ ] R3b Batch manifest validation: jobs that share a target must be ordered by
+  `depends_on`, so they never write the same file at once. Finding 8.
+- [ ] R3c Re-running a conversion into an existing EML directory, or an mbox with
+  `--append`, writes every message again. Make re-runs and resumed jobs idempotent
+  (for example skip messages already present, or refuse a non-empty target without an
+  explicit option). Finding 6.
+- [ ] R3d Batch interruption: forward SIGINT/SIGTERM to running child jobs and bound
+  the drain wait, instead of waiting up to `timeout_sec` per job. Finding 9.
+- [ ] R3e Batch partial jobs: count `partial` jobs in the summary and decide whether the
+  batch exit code and `--resume` should treat them like F5 does. Finding 10.
 - [ ] R4 Review `mail_csv_export.py` and `jmap_logger.py`: formula injection,
   personal data in logs, file permissions.
 - [ ] R5 Review `mail_progress.py`: ETA history file growth and concurrent

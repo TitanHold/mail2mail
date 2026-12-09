@@ -676,14 +676,34 @@ def build_job_command(job: Dict[str, Any], global_dry_run: bool = False) -> List
 def _load_checkpoint(checkpoint_path: Optional[str]) -> Dict[str, Any]:
     if not checkpoint_path or not os.path.isfile(checkpoint_path):
         return {"completed_jobs": {}}
+    problem = "it does not contain a 'completed_jobs' object"
     try:
         with open(checkpoint_path, "r", encoding="utf-8") as f:
             data = json.load(f)
         if isinstance(data, dict) and isinstance(data.get("completed_jobs"), dict):
             return data
-    except Exception:
-        pass
+    except (OSError, ValueError) as exc:
+        problem = str(exc)
+    # Starting over silently would re-run every job (duplicating output for
+    # append-mode or EML-directory targets), so say so.
+    print(
+        f"Warning: ignoring unreadable batch checkpoint {checkpoint_path}: {problem}. "
+        "No jobs will be treated as completed.",
+        file=sys.stderr,
+    )
     return {"completed_jobs": {}}
+
+
+def _checkpoint_entry_matches(entry: Any, job: Dict[str, Any]) -> bool:
+    """True if a checkpoint entry records a successful run of this job as now defined."""
+    if not isinstance(entry, dict) or entry.get("status") != "succeeded":
+        return False
+    if entry.get("target") != job["target"]:
+        return False
+    # Checkpoints written before the source was recorded carry no 'source' key.
+    if "source" in entry and entry["source"] != job["source"]:
+        return False
+    return True
 
 
 def _execute_single_job(
@@ -889,7 +909,10 @@ def run_batch(
 
     eff_checkpoint = checkpoint_path or plan["checkpoint"]
     eff_report = report_path or plan["report"]
-    checkpoint_data = _load_checkpoint(eff_checkpoint) if resume else {"completed_jobs": {}}
+    # The checkpoint is always loaded so that a run without --resume (or with
+    # --only/--skip) keeps the entries of jobs it does not touch. Entries are
+    # only used to skip jobs when resuming.
+    checkpoint_data = _load_checkpoint(eff_checkpoint) if eff_checkpoint else {"completed_jobs": {}}
     completed_from_ckpt: Dict[str, Any] = checkpoint_data.get("completed_jobs", {})
 
     only_set = {x.strip() for x in (only_jobs or []) if x and x.strip()}
@@ -921,6 +944,29 @@ def run_batch(
                 "completed_jobs": completed_from_ckpt,
             }
             _atomic_write_json(eff_checkpoint, payload)
+
+    def _record_job_started(jid: str) -> None:
+        # A job that is about to (re)write its target is no longer complete:
+        # drop its entry first so a crash or failure cannot leave a stale
+        # "succeeded" behind for a later --resume to trust.
+        if dry_run or job_by_id[jid]["options"].get("dry_run"):
+            return
+        with ckpt_lock:
+            had_entry = completed_from_ckpt.pop(jid, None) is not None
+        if had_entry:
+            _save_ckpt_locked()
+
+    def _record_job_succeeded(jid: str, res: Dict[str, Any]) -> None:
+        if res.get("dry_run"):
+            return
+        with ckpt_lock:
+            completed_from_ckpt[jid] = {
+                "status": "succeeded",
+                "finished_at_utc": res.get("finished_at_utc"),
+                "source": res.get("source"),
+                "target": res["target"],
+            }
+        _save_ckpt_locked()
 
     # Pre-mark disabled, filtered, or already-completed (resumed) jobs
     pending_ids: List[str] = []
@@ -971,7 +1017,7 @@ def run_batch(
                 "error": None,
                 "validation": None,
             }
-        elif resume and jid in completed_from_ckpt and completed_from_ckpt[jid].get("status") == "succeeded":
+        elif resume and _checkpoint_entry_matches(completed_from_ckpt.get(jid), j):
             results_by_id[jid] = {
                 "id": jid,
                 "name": j["name"],
@@ -1085,6 +1131,7 @@ def run_batch(
                         for jid in pending_ids:
                             if len(in_flight) < concurrency and all(_dep_succeeded(d) for d in job_by_id[jid]["depends_on"]):
                                 batch_predictor.mark_started(jid)
+                                _record_job_started(jid)
                                 fut = pool.submit(
                                     _execute_single_job,
                                     job_by_id[jid],
@@ -1128,13 +1175,7 @@ def run_batch(
                         results_by_id[jid] = res
                         if res["status"] == "succeeded":
                             ok_cnt += 1
-                            if not res.get("dry_run"):
-                                completed_from_ckpt[jid] = {
-                                    "status": "succeeded",
-                                    "finished_at_utc": res.get("finished_at_utc"),
-                                    "target": res["target"],
-                                }
-                                _save_ckpt_locked()
+                            _record_job_succeeded(jid, res)
                         elif res["status"] == "failed":
                             fail_cnt += 1
                             if on_error == "stop":
@@ -1176,6 +1217,9 @@ def run_batch(
                     results_by_id[jid] = res
                     if res["status"] == "succeeded":
                         ok_cnt += 1
+                        # Jobs that finish while an interruption drains must be
+                        # checkpointed too, or --resume would run them again.
+                        _record_job_succeeded(jid, res)
                     elif res["status"] == "failed":
                         fail_cnt += 1
                     parsed_items = _parse_job_item_count(res.get("stdout", ""))
