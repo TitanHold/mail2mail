@@ -1946,13 +1946,26 @@ def iter_pst_records(
             if rel_parts[-1].lower() in ("deleted items", "trash", "deleted messages"):
                 return
 
+        folder_parts_here = base_parts + (rel_parts if rel_parts else ["Inbox"])
+        folder_label = "/".join(rel_parts) or "(top level)"
+
+        def _pst_error(source_name: str, what: str, exc: BaseException) -> MailRecord:
+            return MailRecord(
+                raw_bytes=b"",
+                folder_parts=list(folder_parts_here),
+                source_name=source_name,
+                error=_describe_read_error(what, exc),
+            )
+
         try:
             items = folder.Items
             count = items.Count
-        except Exception:
+        except Exception as exc:
             count = 0
+            yield _pst_error(folder_label, f"Could not list messages in PST folder {folder_label}", exc)
 
         for idx in range(1, count + 1):
+            lost_attachments: List[str] = []
             try:
                 item = items.Item(idx)
                 if getattr(item, "Class", None) != 43:  # 43 = olMail
@@ -2034,6 +2047,7 @@ def iter_pst_records(
                 atts = getattr(item, "Attachments", None)
                 att_count = getattr(atts, "Count", 0) if atts is not None else 0
                 for a_idx in range(1, att_count + 1):
+                    att = None
                     try:
                         att = atts.Item(a_idx)
                         att_fn = sanitize_name(getattr(att, "FileName", "") or f"att_{a_idx}.bin", max_len=80)
@@ -2055,31 +2069,47 @@ def iter_pst_records(
                             msg.add_attachment(att_data, maintype=maintype, subtype=subtype, filename=att_fn, cid=f"<{cid}>", disposition="inline")
                         else:
                             msg.add_attachment(att_data, maintype=maintype, subtype=subtype, filename=att_fn)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        name = (getattr(att, "FileName", "") if att is not None else "") or f"attachment {a_idx}"
+                        lost_attachments.append(f"{name} ({type(exc).__name__})")
 
+                msg_name = f"pst_msg_{idx:06d}.eml"
                 yield MailRecord(
                     raw_bytes=msg.as_bytes(policy=policy.SMTP),
-                    folder_parts=base_parts + (rel_parts if rel_parts else ["Inbox"]),
-                    source_name=f"pst_msg_{idx:06d}.eml",
+                    folder_parts=folder_parts_here,
+                    source_name=msg_name,
                     is_deleted=False,
                     flags=flags,
                 )
-            except Exception:
+                if lost_attachments:
+                    # The message was saved without these: report them separately so they are counted.
+                    yield MailRecord(
+                        raw_bytes=b"",
+                        folder_parts=list(folder_parts_here),
+                        source_name=msg_name,
+                        error=f"{len(lost_attachments)} attachment(s) could not be read from the PST and are "
+                              f"missing from the saved message: {'; '.join(lost_attachments)[:300]}",
+                    )
+            except Exception as exc:
+                yield _pst_error(f"pst_msg_{idx:06d}.eml", f"Could not read message {idx} in PST folder {folder_label}", exc)
                 continue
 
         try:
             subfolders = folder.Folders
             sub_count = subfolders.Count
-        except Exception:
+        except Exception as exc:
             sub_count = 0
+            yield _pst_error(folder_label, f"Could not list subfolders of PST folder {folder_label}", exc)
 
         for s_idx in range(1, sub_count + 1):
+            sub_label = f"{folder_label}/Folder_{s_idx}"
             try:
                 sub = subfolders.Item(s_idx)
                 sub_name = clean_folder_segment(getattr(sub, "Name", "") or f"Folder_{s_idx}")
+                sub_label = "/".join(rel_parts + [sub_name])
                 yield from _walk_pst_folder(sub, rel_parts + [sub_name])
-            except Exception:
+            except Exception as exc:
+                yield _pst_error(sub_label, f"Could not read PST folder {sub_label}", exc)
                 continue
 
     try:
