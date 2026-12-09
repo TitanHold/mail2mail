@@ -836,7 +836,9 @@ class BatchEtaPredictor:
         clock: Optional[Callable[[], float]] = None,
     ) -> None:
         self._lock = threading.Lock()
-        self._clock = clock or time.monotonic
+        # perf_counter: monotonic and high-resolution on every platform. Before Python 3.13,
+        # time.monotonic() on Windows ticks every ~15.6 ms, so short runs measured 0 s.
+        self._clock = clock or time.perf_counter
         self.concurrency = max(1, int(concurrency))
         self.history_store = history_store
         self._jobs: Dict[str, Dict[str, Any]] = {}
@@ -1279,7 +1281,9 @@ class CliProgressTracker:
         self.non_tty_interval_sec = max(0.0, float(non_tty_interval_sec))
         self.update_every = max(0, int(update_every))
         self.bar_width = max(8, int(bar_width))
-        self._clock: Callable[[], float] = clock or time.monotonic
+        # perf_counter: see BatchEtaPredictor. A coarse clock made fast conversions measure
+        # 0 s, so their throughput was never recorded to the ETA history file.
+        self._clock: Callable[[], float] = clock or time.perf_counter
         self._ewma_alpha: float = max(0.05, min(0.95, float(ewma_alpha)))
 
         self.operation_key: Optional[str] = operation_key.strip().lower() if operation_key else None
