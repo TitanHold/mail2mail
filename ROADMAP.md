@@ -97,7 +97,7 @@ worked one per pull request, by people or by scheduled Claude runs.
   is running (lock file), so concurrent runs cannot overwrite each other's checkpoint
   entries or targets. See `docs/reviews/R3-batch.md` finding 7. PR #31.
 - [x] R3b Batch manifest validation: jobs that share a target must be ordered by
-  `depends_on`, so they never write the same file at once. Finding 8.
+  `depends_on`, so they never write the same file at once. Finding 8. PR #32.
 - [ ] R3c Re-running a conversion into an existing EML directory, or an mbox with
   `--append`, writes every message again. Make re-runs and resumed jobs idempotent
   (for example skip messages already present, or refuse a non-empty target without an
