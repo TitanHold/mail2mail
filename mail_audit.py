@@ -94,6 +94,10 @@ class AuditRecord:
 
 
 
+# Exit code for a conversion that finished but had FAILED or DEGRADED messages.
+EXIT_PARTIAL = 3
+
+
 def message_content_profile(raw: bytes) -> Tuple[int, int, int]:
     """
     (body parts, attachments, total decoded attachment bytes) of an RFC 5322 message.
@@ -169,6 +173,9 @@ class AuditLogger:
         self.error_log_path = error_log_path
         self.log_file_path = log_file_path
         self.quiet = quiet
+        # Counts from the last completed reconciliation summary (see partial_run_message).
+        self.summary_failed = 0
+        self.summary_degraded = 0
         self.verbose = verbose
         self.append = append
 
@@ -227,6 +234,15 @@ class AuditLogger:
                 print(f"[{level.upper()}] {msg}", file=sys.stderr)
             else:
                 print(msg)
+
+    def partial_run_message(self) -> Optional[str]:
+        """A one-line explanation when the last run had failed or degraded messages, else None."""
+        if not (self.summary_failed or self.summary_degraded):
+            return None
+        return (
+            f"Finished with {self.summary_failed:,} failed and {self.summary_degraded:,} degraded "
+            f"message(s); exiting with code {EXIT_PARTIAL}. Pass --allow-partial to exit 0."
+        )
 
     def info(self, msg: str) -> None:
         self.log("INFO", msg)
@@ -381,6 +397,9 @@ class AuditLogger:
         interruption_reason: str = "",
         degraded: int = 0,
     ) -> None:
+        if not interrupted:
+            self.summary_failed = int(failed)
+            self.summary_degraded = int(degraded)
         elapsed = max(time.time() - start_time, 1e-6)
         rate = exported / elapsed
         mb_rate = (total_bytes / (1024 * 1024)) / elapsed if total_bytes else 0.0

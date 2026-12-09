@@ -49,7 +49,7 @@ from mail_formats import (
     update_status_headers,
     win_long_path,
 )
-from mail_audit import AuditLogger, AuditRecord, compare_message_content, compute_sha256, perform_dry_run
+from mail_audit import EXIT_PARTIAL, AuditLogger, AuditRecord, compare_message_content, compute_sha256, perform_dry_run
 from mail_filter import DateFilter, FolderFilter, MigrationState, parse_size_bytes
 from mail_progress import CliProgressTracker, ThroughputHistoryStore, estimate_workload
 from mail_shutdown import ShutdownController
@@ -620,6 +620,11 @@ def build_arg_parser(prog: Optional[str] = None) -> argparse.ArgumentParser:
     ap.add_argument("--log-file", help="Path to write persistent operational log file")
     ap.add_argument("--pick", "--browse", action="store_true", help="Launch native host OS file/folder picker dialogs to select source and/or destination")
     ap.add_argument("--dry-run", action="store_true", help="Perform pre-flight inspection and report without modifying disk")
+    ap.add_argument(
+        "--allow-partial",
+        action="store_true",
+        help="Exit 0 even when some messages failed or were degraded (default: exit code 3)",
+    )
     ap.add_argument("-v", "--verbose", action="store_true", help="Enable verbose logging")
     ap.add_argument("-q", "--quiet", action="store_true", help="Suppress progress output, show only summary and errors")
     return ap
@@ -728,6 +733,10 @@ def main(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> None:
             )
             if shutdown.is_interrupted:
                 sys.exit(130)
+            partial = logger.partial_run_message()
+            if partial and not args.allow_partial:
+                logger.warn(partial)
+                sys.exit(EXIT_PARTIAL)
         except KeyboardInterrupt:
             shutdown.request_stop("KeyboardInterrupt (Ctrl+C)")
             sys.exit(130)

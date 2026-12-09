@@ -58,7 +58,7 @@ worked one per pull request, by people or by scheduled Claude runs.
 - [x] F4 Audit DEGRADED status: compare body parts, attachment count and total
   attachment bytes between each source message and its output; a mismatch is
   DEGRADED with a reason, counted separately in the summary.
-- [ ] F5 Exit non-zero when any message is FAILED or DEGRADED, unless
+- [x] F5 Exit non-zero when any message is FAILED or DEGRADED, unless
   `--allow-partial` is passed. After: F4.
 - [x] F6 Warn when a source yields no messages.
 - [x] F7 Damaged archives: an error part-way through a `.gz`, `.bz2`, `.xz`,
