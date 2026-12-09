@@ -53,7 +53,7 @@ worked one per pull request, by people or by scheduled Claude runs.
   reason. Code changes come in later items.
 - [x] F2 `.msg` reader: a message that fails to parse is reported as FAILED in
   the audit with the error, instead of an empty message. After: F1.
-- [ ] F3 `.olm` reader: an XML file that fails to parse is reported in the audit
+- [x] F3 `.olm` reader: an XML file that fails to parse is reported in the audit
   instead of skipped silently. After: F1.
 - [ ] F4 Audit DEGRADED status: compare body parts, attachment count and total
   attachment bytes between each source message and its output; a mismatch is
