@@ -35,7 +35,7 @@ class TestBatchPartial(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
 
-    def _fake_exec(self, job, dry_run, pst_lock, env=None):
+    def _fake_exec(self, job, dry_run, pst_lock, env=None, **_kwargs):
         jid = job["id"]
         self.calls.append(jid)
         outcome = self.outcomes.get(jid, "ok")

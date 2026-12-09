@@ -46,7 +46,7 @@ class TestBatchResume(unittest.TestCase):
             self.addCleanup(p.stop)
         self.addCleanup(self._tmp.cleanup)
 
-    def _fake_exec(self, job, dry_run, pst_lock, env=None):
+    def _fake_exec(self, job, dry_run, pst_lock, env=None, **_kwargs):
         jid = job["id"]
         if jid in self.interrupt_during:
             # Simulate Ctrl+C arriving while this job is still running.

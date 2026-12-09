@@ -31,7 +31,7 @@ class TestBatchRunLock(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def _fake_exec(self, job, dry_run, pst_lock, env=None):
+    def _fake_exec(self, job, dry_run, pst_lock, env=None, **_kwargs):
         if job["id"] == "slow":
             self.started.set()
             self.release.wait(10)

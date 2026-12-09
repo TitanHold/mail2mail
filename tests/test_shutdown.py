@@ -45,6 +45,22 @@ class TestShutdownController(unittest.TestCase):
         self.assertEqual(controller.interruption_reason, "Testing manual halt")
         self.assertEqual(callback_ran, [True])
 
+    def test_force_callbacks_run_before_forced_exit(self):
+        from unittest import mock
+
+        controller = ShutdownController(tool_name="test")
+        graceful, forced = [], []
+        controller.register_callback(lambda: graceful.append(True))
+        controller.register_force_callback(lambda: forced.append(True))
+        with mock.patch("mail_shutdown.os._exit") as fake_exit, \
+                mock.patch("sys.stderr"):
+            controller._handle_signal(signal.SIGTERM, None)
+            self.assertEqual((graceful, forced), ([True], []))
+            fake_exit.assert_not_called()
+            controller._handle_signal(signal.SIGTERM, None)
+        self.assertEqual(forced, [True])
+        fake_exit.assert_called_once_with(130)
+
     def test_controller_pause_and_resume(self):
         controller = ShutdownController(tool_name="test")
         self.assertFalse(controller.is_paused)
