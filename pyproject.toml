@@ -76,6 +76,7 @@ py-modules = [
     "file_picker",
     "jmap_logger",
     "mail_formats",
+    "mail_rtf",
     "mail_audit",
     "mail_filter",
     "mail_progress",

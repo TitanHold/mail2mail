@@ -48,6 +48,8 @@ from email.utils import parsedate_to_datetime
 from typing import BinaryIO, Dict, Iterator, List, Optional, Set, Tuple
 import xml.etree.ElementTree as ET
 
+from mail_rtf import decompress_rtf, rtf_to_body
+
 
 # ----------------------- Constants & Regexes -----------------------
 
@@ -1404,6 +1406,19 @@ def _build_msg_from_ole(ole: _Ole2Reader, prefix: str, depth: int = 0) -> Tuple[
                 body_html = html_bin.decode("utf-8")
             except UnicodeDecodeError:
                 body_html = html_bin.decode("cp1252", errors="replace")
+    if not body_html or not body_text:
+        # Many Outlook messages keep their formatted body only in PR_RTF_COMPRESSED:
+        # either encapsulated HTML (\fromhtml1) or plain RTF.
+        rtf_comp = _get_msg_prop_bin(ole, prefix, "1009")
+        if rtf_comp:
+            try:
+                kind, rtf_body = rtf_to_body(decompress_rtf(rtf_comp))
+            except Exception:
+                kind, rtf_body = "", ""
+            if kind == "html" and not body_html:
+                body_html = rtf_body
+            elif kind == "text" and not body_text and not body_html:
+                body_text = rtf_body
 
     sender_name = _get_msg_prop_str(ole, prefix, "0C1A") or _get_msg_prop_str(ole, prefix, "0042")
     sender_email = (
