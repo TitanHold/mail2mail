@@ -91,6 +91,17 @@ class TestRtfToBody(unittest.TestCase):
             ("text", "Hello world,\r\nsecond line \u00e9t\u00e9\ttabbed\r\nvisible\r\n"),
         )
 
+    def test_plain_rtf_keeps_hyperlink_display_text(self):
+        rtf = (
+            rb"{\rtf1\ansi\ansicpg1252 Please {\field{\*\fldinst{HYPERLINK \"https://example.com/r\"}}"
+            rb"{\fldrslt{\ul\cf1 click here}}} to read it.\par "
+            rb"See {\field{\fldinst HYPERLINK https://x.test}{\fldrslt the docs}} now.}"
+        )
+        self.assertEqual(
+            rtf_to_body(rtf),
+            ("text", "Please click here to read it.\r\nSee the docs now.\r\n"),
+        )
+
     def test_non_rtf_input(self):
         self.assertEqual(rtf_to_body(b"not rtf"), ("", ""))
         self.assertEqual(rtf_to_body(b"{\\rtf1 }"), ("", ""))
