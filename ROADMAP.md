@@ -105,7 +105,7 @@ worked one per pull request, by people or by scheduled Claude runs.
 - [ ] R3d Batch interruption: forward SIGINT/SIGTERM to running child jobs and bound
   the drain wait, instead of waiting up to `timeout_sec` per job. Finding 9.
 - [x] R3e Batch partial jobs: count `partial` jobs in the summary and decide whether the
-  batch exit code and `--resume` should treat them like F5 does. Finding 10.
+  batch exit code and `--resume` should treat them like F5 does. Finding 10. PR #35.
 - [ ] R4 Review `mail_csv_export.py` and `jmap_logger.py`: formula injection,
   personal data in logs, file permissions.
 - [ ] R5 Review `mail_progress.py`: ETA history file growth and concurrent
