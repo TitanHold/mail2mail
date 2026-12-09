@@ -75,6 +75,9 @@ def _run_cli_subprocess(cmd: List[str], op_name: str) -> str:
 
     stdout = _bound_output(proc.stdout)
     stderr = _bound_output(proc.stderr)
+    if proc.returncode == mail_audit.EXIT_PARTIAL:
+        # Finished, but some messages failed or were degraded: return the output with the warning.
+        return (stdout.strip() + "\n\n[partial] " + (stderr.strip() or "Some messages failed or were degraded.")).strip()
     if proc.returncode != 0:
         raise RuntimeError(f"{op_name} failed (code {proc.returncode}):\n{stderr or stdout}")
     return stdout.strip()

@@ -323,7 +323,10 @@ class TestPstFlagsHtmlEscapingAndSinglePstFallback(unittest.TestCase):
              patch.object(mail2pst, "ensure_outlook_with_logon", return_value=(MagicMock(), MagicMock())), \
              patch.object(mail2pst, "PstRouter", return_value=fake_router), \
              patch.object(mail2pst, "get_or_create_folder_path", return_value=fake_dest):
-            mail2pst.main([src_eml, pst_target, "-q"])
+            # The message could not be imported, so the run ends with the partial exit code (F5).
+            with self.assertRaises(SystemExit) as cm:
+                mail2pst.main([src_eml, pst_target, "-q"])
+            self.assertEqual(cm.exception.code, 3)
 
         unimported_dir = os.path.join(os.path.dirname(pst_target), "_unimported_messages")
         self.assertTrue(os.path.isdir(unimported_dir))

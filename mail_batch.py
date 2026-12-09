@@ -30,6 +30,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 import mail2mbox
 import mail_validate
+from mail_audit import EXIT_PARTIAL
 from mail_progress import (
     BatchEtaPredictor,
     CliProgressTracker,
@@ -785,7 +786,10 @@ def _execute_single_job(
 
     stdout = _bound_text(proc.stdout)
     stderr = _bound_text(proc.stderr)
-    ok = proc.returncode == 0
+    # EXIT_PARTIAL (3): the conversion finished but some messages failed or were
+    # degraded. The job still counts as succeeded; `partial` records it.
+    partial = proc.returncode == EXIT_PARTIAL
+    ok = proc.returncode == 0 or partial
     error_msg: Optional[str] = None
     validation_summary: Optional[Dict[str, Any]] = None
 
@@ -824,7 +828,8 @@ def _execute_single_job(
         "target": job["target"],
         "target_format": job["target_format"],
         "status": "succeeded" if ok else "failed",
-        "exit_code": 0 if ok else (proc.returncode if proc.returncode != 0 else 1),
+        "partial": bool(partial and ok),
+        "exit_code": (EXIT_PARTIAL if partial else 0) if ok else (proc.returncode if proc.returncode != 0 else 1),
         "dry_run": is_dry_run,
         "started_at_utc": started_at,
         "finished_at_utc": _utc_now_iso(),
