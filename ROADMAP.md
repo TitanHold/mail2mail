@@ -71,7 +71,7 @@ worked one per pull request, by people or by scheduled Claude runs.
   nested mailbox that fails to parse, is reported instead of skipped. After: F1.
 - [ ] F9 PST writer: failures setting read state, flags, sent date or the target
   folder are reported as DEGRADED. After: F4.
-- [ ] F10 PST reader: folders, messages and attachments that fail to read are
+- [x] F10 PST reader: folders, messages and attachments that fail to read are
   reported instead of skipped. After: F1.
 
 ### Review the 8 December additions (plan Phase 4)
