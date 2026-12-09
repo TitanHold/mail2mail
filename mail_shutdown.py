@@ -43,6 +43,7 @@ class ShutdownController:
         self._interruption_reason = ""
         self._interrupt_count = 0
         self._callbacks: List[Callable[[], None]] = []
+        self._force_callbacks: List[Callable[[], None]] = []
 
         self._old_handlers: dict[int, Any] = {}
         self._installed = False
@@ -95,6 +96,13 @@ class ShutdownController:
         """Register a cleanup function to execute when shutdown is triggered."""
         with self._lock:
             self._callbacks.append(fn)
+
+    def register_force_callback(self, fn: Callable[[], None]) -> None:
+        """Register a function to run on a forced (second) interruption, just before
+        the process exits. It must be quick: for example killing child processes so
+        they are not orphaned."""
+        with self._lock:
+            self._force_callbacks.append(fn)
 
     def _run_callbacks(self) -> None:
         with self._lock:
@@ -222,6 +230,11 @@ class ShutdownController:
         elif count >= 2:
             # Second signal -> immediate force termination
             self._restore_posix_termios()
+            for cb in list(self._force_callbacks):
+                try:
+                    cb()
+                except Exception:
+                    pass
             emergency_msg = "\n[!] Force termination requested by user. Aborting process immediately.\n"
             try:
                 sys.stderr.write(emergency_msg)

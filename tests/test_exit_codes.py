@@ -78,8 +78,11 @@ class TestCallersTreatPartialAsSuccess(unittest.TestCase):
                 f.write(GOOD_EML)
             job = {"id": "j1", "name": "j1", "source": src, "target": os.path.join(td, "out"),
                    "target_format": "eml", "options": {}, "depends_on": []}
-            with mock.patch.object(mail_batch.subprocess, "run", return_value=self._partial()), \
-                    mock.patch.object(mail_batch, "build_job_command", return_value=["x"]):
+            # Jobs run through Popen (R3d), so use a real child that exits with EXIT_PARTIAL.
+            child = [sys.executable, "-c",
+                     "import sys; sys.stdout.write('summary text'); sys.stderr.write('1 failed'); "
+                     f"sys.exit({mail_audit.EXIT_PARTIAL})"]
+            with mock.patch.object(mail_batch, "build_job_command", return_value=child):
                 res = mail_batch._execute_single_job(job, False, threading.Lock())
         self.assertEqual(res["status"], "succeeded")
         self.assertTrue(res["partial"])
