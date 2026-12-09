@@ -1708,11 +1708,24 @@ def iter_olm_records(
         try:
             xml_bytes = _read_member_checked(member)
             if _xml_has_prohibited_declarations(xml_bytes):
+                # Refused for safety (DOCTYPE/ENTITY declarations), but never silently.
+                yield MailRecord(
+                    raw_bytes=b"",
+                    folder_parts=list(folder_parts),
+                    source_name=member,
+                    error="Refused .olm message file: XML contains DOCTYPE or ENTITY declarations",
+                )
                 continue
             root = ET.fromstring(xml_bytes)
         except ArchiveSizeLimitError:
             raise
-        except Exception:
+        except Exception as exc:
+            yield MailRecord(
+                raw_bytes=b"",
+                folder_parts=list(folder_parts),
+                source_name=member,
+                error=_describe_read_error("Unreadable .olm message file", exc),
+            )
             continue
 
         email_elems = root.findall(".//email") if root.tag != "email" else [root]
