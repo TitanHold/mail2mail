@@ -62,6 +62,7 @@ import {
   type ReportSectionsConfig,
 } from './utils/jmapReportExport';
 import { classifyDroppedLocalFile } from './utils/localFileDrop';
+import { apiFetch } from './utils/apiFetch';
 
 export function App() {
   const [availableFiles, setAvailableFiles] = useState<DiscoveredLogFile[]>([]);
@@ -152,7 +153,7 @@ export function App() {
       setLoading(true);
       setErrorMessage(null);
       try {
-        const res = await fetch(`/api/jmap-logs/content?file=${encodeURIComponent(relPath)}`);
+        const res = await apiFetch(`/api/jmap-logs/content?file=${encodeURIComponent(relPath)}`);
         if (!res.ok) {
           const body = (await res.json().catch(() => ({}))) as { error?: string };
           throw new Error(body.error ?? `Failed to load log file (HTTP ${res.status})`);
@@ -193,7 +194,7 @@ export function App() {
       setLoading(true);
       setErrorMessage(null);
       try {
-        const res = await fetch('/api/jmap-logs');
+        const res = await apiFetch('/api/jmap-logs');
         if (!res.ok) {
           throw new Error(`Failed to list workspace JMAP logs (HTTP ${res.status})`);
         }
@@ -226,7 +227,7 @@ export function App() {
   const loadBatchQueueFromServer = useCallback(async (relPath: string) => {
     setBatchError(null);
     try {
-      const res = await fetch(`/api/batch-queues/content?file=${encodeURIComponent(relPath)}`);
+      const res = await apiFetch(`/api/batch-queues/content?file=${encodeURIComponent(relPath)}`);
       if (!res.ok) {
         const body = (await res.json().catch(() => ({}))) as { error?: string };
         throw new Error(body.error ?? `Failed to load batch queue (HTTP ${res.status})`);
@@ -247,7 +248,7 @@ export function App() {
 
   const discoverAndLoadBatchQueues = useCallback(async () => {
     try {
-      const res = await fetch('/api/batch-queues');
+      const res = await apiFetch('/api/batch-queues');
       if (!res.ok) return;
       const data = (await res.json()) as { files: DiscoveredBatchFile[] };
       const files = data.files ?? [];
@@ -327,7 +328,7 @@ export function App() {
 
     if (!customSourceLabel && selectedFile) {
       try {
-        const res = await fetch(`/api/jmap-logs/content?file=${encodeURIComponent(selectedFile)}`);
+        const res = await apiFetch(`/api/jmap-logs/content?file=${encodeURIComponent(selectedFile)}`);
         if (res.ok) {
           const data = (await res.json()) as LogContentResponse;
           refreshedAny = true;
@@ -350,7 +351,7 @@ export function App() {
 
     if (selectedBatchFile) {
       try {
-        const res = await fetch(
+        const res = await apiFetch(
           `/api/batch-queues/content?file=${encodeURIComponent(selectedBatchFile)}`
         );
         if (res.ok) {

@@ -79,7 +79,7 @@ worked one per pull request, by people or by scheduled Claude runs.
 - [x] R1 Security review of `server.ts`, `serverAuth.ts` and
   `serverJmapSecurity.ts`: what listens where, authentication, file access
   scope, credential storage.
-- [ ] R1a Dashboard log endpoints require authentication: `/api/jmap-logs*` and
+- [x] R1a Dashboard log endpoints require authentication (optional, owner decision): `/api/jmap-logs*` and
   `/api/batch-queues*` currently need no token and return audit data (subjects,
   senders, recipients). Give the dashboard a way to authenticate, then require it.
   See `docs/reviews/R1-server-security.md`.

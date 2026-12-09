@@ -581,3 +581,37 @@ test('JMAP method allowlist: read methods only unless writes are enabled', () =>
   if (!refused.ok) assert.equal(refused.status, 403);
   assert.equal(validateJmapMethodCalls(call, { allowWrites: true }).ok, true);
 });
+
+test('requireAuthForLogs puts the log and batch-queue endpoints behind the API token', async () => {
+  const fixture = await createServerFixture({ requireAuthForLogs: true });
+  try {
+    const paths = [
+      '/api/jmap-logs',
+      '/api/jmap-logs/content?file=samples/jmap_with_errors.jsonl',
+      '/api/batch-queues',
+      '/api/batch-queues/content?file=samples/batch_queue_report.json',
+    ];
+    for (const p of paths) {
+      const anon = await fetch(`${fixture.baseUrl}${p}`);
+      assert.equal(anon.status, 401, `${p} without a token`);
+      const authed = await fetch(`${fixture.baseUrl}${p}`, { headers: fixture.authHeaders });
+      assert.equal(authed.status, 200, `${p} with the token`);
+    }
+    assert.equal((await fetch(`${fixture.baseUrl}/health`)).status, 200);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test('MAIL2MAIL_REQUIRE_AUTH_FOR_LOGS=1 enables the same protection', async () => {
+  const previous = process.env.MAIL2MAIL_REQUIRE_AUTH_FOR_LOGS;
+  process.env.MAIL2MAIL_REQUIRE_AUTH_FOR_LOGS = '1';
+  const fixture = await createServerFixture();
+  try {
+    assert.equal((await fetch(`${fixture.baseUrl}/api/jmap-logs`)).status, 401);
+  } finally {
+    await fixture.close();
+    if (previous === undefined) delete process.env.MAIL2MAIL_REQUIRE_AUTH_FOR_LOGS;
+    else process.env.MAIL2MAIL_REQUIRE_AUTH_FOR_LOGS = previous;
+  }
+});
