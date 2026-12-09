@@ -61,7 +61,7 @@ worked one per pull request, by people or by scheduled Claude runs.
 - [ ] F5 Exit non-zero when any message is FAILED or DEGRADED, unless
   `--allow-partial` is passed. After: F4.
 - [x] F6 Warn when a source yields no messages.
-- [ ] F7 Damaged archives: an error part-way through a `.gz`, `.bz2`, `.xz`,
+- [x] F7 Damaged archives: an error part-way through a `.gz`, `.bz2`, `.xz`,
   `.zip`, `.olm` or `.tar` source is reported in the audit with how many messages
   were read, and never falls through to other format branches or the raw-bytes
   fallback. Reproduced: a truncated `.mbox.gz` saved 2 of 5 messages and a damaged
