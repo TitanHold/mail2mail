@@ -37,7 +37,7 @@ worked one per pull request, by people or by scheduled Claude runs.
 - [ ] S1 RTF plain-text bodies keep hyperlink display text. `mail_rtf.py` skips
   the whole `\field` group, losing `\fldrslt` text such as "click here". Keep the
   result text, drop the instruction.
-- [ ] S2 Flaky Windows CI test for ETA history. In PR #9.
+- [x] S2 Flaky Windows CI test for ETA history (clock resolution). PR #9.
 
 ### Fail loudly (plan Phase 2)
 
