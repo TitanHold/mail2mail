@@ -83,7 +83,7 @@ worked one per pull request, by people or by scheduled Claude runs.
   `/api/batch-queues*` currently need no token and return audit data (subjects,
   senders, recipients). Give the dashboard a way to authenticate, then require it.
   See `docs/reviews/R1-server-security.md`.
-- [ ] R1b JMAP proxy allows only read methods (`*/get`, `*/query`, `*/changes`,
+- [x] R1b JMAP proxy allows only read methods (`*/get`, `*/query`, `*/changes`,
   `*/queryChanges`) unless an explicit option enables writes.
 - [ ] R1c Run `npm run test:ui-logic` (server and `src/utils` tests) in CI.
 - [ ] R2 Review `mail_validate.py`: does it check against the format

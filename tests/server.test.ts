@@ -7,7 +7,7 @@ import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { createApp, type CreateAppOptions } from '../server';
 import { createBearerAuth } from '../serverAuth';
-import { validateUpstreamJmapUrl } from '../serverJmapSecurity';
+import { isReadOnlyJmapMethod, validateJmapMethodCalls, validateUpstreamJmapUrl } from '../serverJmapSecurity';
 
 interface TestFixture {
   baseUrl: string;
@@ -469,6 +469,23 @@ test('JMAP API proxy injects server-side Bearer token, blocks cross-origin calls
     const reqBody = (await reqRes.json()) as { methodResponses: unknown[] };
     assert.equal(reqBody.methodResponses.length, 1);
 
+    // Write methods are refused (403) by default and never reach the upstream server
+    for (const write of ['Email/set', 'EmailSubmission/set', 'Mailbox/set', 'Email/import']) {
+      const writeRes = await fetch(`${fixture.baseUrl}/api/jmap/request`, {
+        method: 'POST',
+        headers: { ...fixture.authHeaders, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          apiUrl,
+          methodCalls: [
+            ['Mailbox/get', { accountId: 'acc-proxy-1', ids: null }, 'm0'],
+            [write, { accountId: 'acc-proxy-1', destroy: ['e1'] }, 'w1'],
+          ],
+        }),
+      });
+      assert.equal(writeRes.status, 403, `${write} should be refused`);
+      assert.match(((await writeRes.json()) as { error: string }).error, /read-only/);
+    }
+
     // Cross-origin apiUrl must be rejected (400) without sending JMAP token
     const crossRes = await fetch(`${fixture.baseUrl}/api/jmap/request`, {
       method: 'POST',
@@ -549,4 +566,18 @@ test('hostnameFromHostHeader strips ports and IPv6 brackets', async () => {
   assert.equal(hostnameFromHostHeader('::1'), '::1');
   assert.equal(hostnameFromHostHeader(''), null);
   assert.equal(hostnameFromHostHeader(undefined), null);
+});
+
+test('JMAP method allowlist: read methods only unless writes are enabled', () => {
+  for (const m of ['Mailbox/get', 'Email/query', 'Email/changes', 'Email/queryChanges', 'Thread/get', 'Core/echo']) {
+    assert.equal(isReadOnlyJmapMethod(m), true, m);
+  }
+  for (const m of ['Email/set', 'Email/copy', 'Email/import', 'EmailSubmission/set', 'Email/parse', 'get', '/get']) {
+    assert.equal(isReadOnlyJmapMethod(m), false, m);
+  }
+  const call = [['Email/set', { accountId: 'a', destroy: ['e1'] }, 'c1']];
+  const refused = validateJmapMethodCalls(call);
+  assert.equal(refused.ok, false);
+  if (!refused.ok) assert.equal(refused.status, 403);
+  assert.equal(validateJmapMethodCalls(call, { allowWrites: true }).ok, true);
 });

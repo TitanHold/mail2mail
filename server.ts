@@ -539,6 +539,12 @@ export interface CreateAppOptions {
   jmapSessionUrl?: string;
   allowLoopbackJmapHttp?: boolean;
   /**
+   * Allow JMAP methods that change data (e.g. Email/set, EmailSubmission/set).
+   * Defaults to MAIL2MAIL_JMAP_ALLOW_WRITES=1; otherwise only read methods
+   * ("Foo/get", "Foo/query", "Foo/changes", "Foo/queryChanges", "Core/echo") are proxied.
+   */
+  allowJmapWrites?: boolean;
+  /**
    * Extra Host header names accepted besides localhost, 127.0.0.1 and ::1.
    * Defaults to MAIL2MAIL_ALLOWED_HOSTS (comma-separated). Other Host values are
    * refused, which blocks DNS-rebinding reads of the unauthenticated endpoints.
@@ -557,6 +563,8 @@ export function createApp(options: CreateAppOptions = {}): Express {
     DEFAULT_JMAP_SESSION_URL
   ).trim();
   const allowLoopbackJmapHttp = Boolean(options.allowLoopbackJmapHttp);
+  const allowJmapWrites =
+    options.allowJmapWrites ?? (process.env.MAIL2MAIL_JMAP_ALLOW_WRITES ?? '').trim() === '1';
   const redactionSecrets = [
     ...auth.getConfiguredSecretsForRedaction(),
     ...(jmapToken ? [jmapToken] : []),
@@ -892,9 +900,9 @@ export function createApp(options: CreateAppOptions = {}): Express {
       return;
     }
 
-    const callsCheck = validateJmapMethodCalls(body.methodCalls);
+    const callsCheck = validateJmapMethodCalls(body.methodCalls, { allowWrites: allowJmapWrites });
     if (!callsCheck.ok) {
-      res.status(400).json({ error: callsCheck.error });
+      res.status(callsCheck.status).json({ error: callsCheck.error });
       return;
     }
 
