@@ -1313,8 +1313,14 @@ def _reconcile_with_source(
     tgt_map: Dict[str, List[Dict[str, Any]]] = {}
     src_total = 0
     tgt_total = 0
+    unreadable: List[str] = []
 
-    for rec in iter_mail_records(source_path, include_deleted=include_deleted):
+    # include_errors: source items the readers could not read must count as not converted,
+    # not vanish from the comparison.
+    for rec in iter_mail_records(source_path, include_deleted=include_deleted, include_errors=True):
+        if rec.error:
+            unreadable.append(f"{rec.source_name}: {rec.error}")
+            continue
         src_total += 1
         fp = _extract_message_fingerprint(rec.raw_bytes)
         src_map.setdefault(fp["key"], []).append(fp)
@@ -1352,6 +1358,26 @@ def _reconcile_with_source(
                 target_path,
             )
 
+    fewer_copies = {
+        k: (len(src_map[k]), len(tgt_map[k])) for k in matched_keys if len(src_map[k]) > len(tgt_map[k])
+    }
+    if fewer_copies:
+        k0, (s_n, t_n) = next(iter(fewer_copies.items()))
+        collector.add_warning(
+            "RECONCILE_FEWER_COPIES",
+            f"{len(fewer_copies)} message identity(ies) have fewer copies in the converted mailbox than in the "
+            f"source (e.g. {k0}: source={s_n}, target={t_n}). Expected if deduplication removed them; otherwise "
+            f"messages sharing a Message-ID (or sender, subject and date) were lost.",
+            target_path,
+        )
+    if unreadable:
+        collector.add_error(
+            "RECONCILE_SOURCE_UNREADABLE",
+            f"{len(unreadable)} source item(s) could not be read, so they cannot be in the converted mailbox "
+            f"(e.g. {unreadable[0]}).",
+            source_path,
+        )
+
     if missing_keys:
         sample = ", ".join(missing_keys[:5])
         collector.add_error(
@@ -1366,11 +1392,13 @@ def _reconcile_with_source(
             target_path,
         )
 
-    passed = (len(missing_keys) == 0) and (attachment_mismatches == 0)
+    passed = (len(missing_keys) == 0) and (attachment_mismatches == 0) and not unreadable
     collector.add_check(
         "source_reconciliation",
         passed,
-        f"Matched {len(matched_keys)}/{len(src_map)} unique message(s) (source={src_total}, target={tgt_total}, missing={len(missing_keys)}, attachment_mismatches={attachment_mismatches}).",
+        f"Matched {len(matched_keys)}/{len(src_map)} unique message(s) (source={src_total}, target={tgt_total}, "
+        f"missing={len(missing_keys)}, unreadable_source={len(unreadable)}, "
+        f"fewer_copies={len(fewer_copies)}, attachment_mismatches={attachment_mismatches}).",
     )
 
     return {
@@ -1380,6 +1408,9 @@ def _reconcile_with_source(
         "matched_unique_messages": len(matched_keys),
         "missing_count": len(missing_keys),
         "missing_sample": missing_keys[:10],
+        "unreadable_source_count": len(unreadable),
+        "unreadable_source_sample": unreadable[:10],
+        "fewer_copies_count": len(fewer_copies),
         "extra_count": len(extra_keys),
         "header_mismatches": header_mismatches,
         "attachment_mismatches": attachment_mismatches,

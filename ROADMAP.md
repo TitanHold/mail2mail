@@ -86,8 +86,11 @@ worked one per pull request, by people or by scheduled Claude runs.
 - [x] R1b JMAP proxy allows only read methods (`*/get`, `*/query`, `*/changes`,
   `*/queryChanges`) unless an explicit option enables writes.
 - [x] R1c Run `npm run test:ui-logic` (server and `src/utils` tests) in CI.
-- [ ] R2 Review `mail_validate.py`: does it check against the format
+- [x] R2 Review `mail_validate.py`: does it check against the format
   specifications or only against mail2mail's own output?
+- [ ] R2a `validate --source`: reconcile mbox, Maildir and EML with an independent reader
+  (Python's `mailbox` / `email` packages) instead of mail2mail's own, so reader bugs do not
+  cancel out. See `docs/reviews/R2-validate.md`.
 - [ ] R3 Review `mail_batch.py`: resume after a crash, running twice, concurrent
   runs, partial failure.
 - [ ] R4 Review `mail_csv_export.py` and `jmap_logger.py`: formula injection,
