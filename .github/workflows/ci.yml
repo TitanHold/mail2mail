@@ -54,3 +54,28 @@ jobs:
 
       - name: Verify CLI entry points
         run: mail2mail --help
+
+  ui-logic:
+    name: TypeScript server and UI logic
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund --ignore-scripts
+
+      - name: Type check
+        run: npm run lint
+
+      - name: Run server and UI logic tests (includes the Host-header and auth checks)
+        run: npm run test:ui-logic
