@@ -98,7 +98,7 @@ worked one per pull request, by people or by scheduled Claude runs.
   entries or targets. See `docs/reviews/R3-batch.md` finding 7. PR #31.
 - [ ] R3b Batch manifest validation: jobs that share a target must be ordered by
   `depends_on`, so they never write the same file at once. Finding 8.
-- [ ] R3c Re-running a conversion into an existing EML directory, or an mbox with
+- [x] R3c Re-running a conversion into an existing EML directory, or an mbox with
   `--append`, writes every message again. Make re-runs and resumed jobs idempotent
   (for example skip messages already present, or refuse a non-empty target without an
   explicit option). Finding 6.

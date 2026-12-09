@@ -17,6 +17,12 @@ and releases follow **GUAP Policy G10** (`YYYY.MM.DD-<h4 >` Git tags; PEP 440 / 
 - **Automated Security Scanning, Policy G10 Releases & MCP Policy Hardening**: Added `.github/workflows/codeql.yml` (CodeQL static analysis for Python and GitHub Actions), aligned `.github/workflows/release.yml` to Policy G10 (`YYYY.MM.DD-<h4 >`) tags with protected `release-approval` environments, and enforced default `ReadOnlyOnly` (`-32003`) / `--dry-run-only` / `--allow-mutating` + `confirm_destructive` policy gates across all 5 MCP tools (`3` read-only + `2` mutating).
 
 ### Fixed
+- **Re-running a conversion no longer duplicates messages (ROADMAP R3c).** `mail2eml` skips a
+  message when a file with exactly the same bytes is already in its target directory, and
+  `mail2mbox --append` skips a message whose entry is already in the target mbox (any
+  `__partN` rotation files and `.gz`/`.bz2`/`.xz` included). Skips are audited as
+  `SKIPPED_DUPLICATE` with the existing path; identical messages that occur several times in
+  the source are still all kept.
 - **Sample PST fixtures are now documented honestly.** The three files in `samples/pst/` are
   synthetic containers from an early `mail2rust` prototype; they are not readable by Outlook,
   `scanpst.exe` or libpff. `samples/README.md` previously described them as "verified,

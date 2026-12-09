@@ -114,6 +114,11 @@ The same happens when a job crashes part-way and is resumed: the messages it alr
 are written again. Making re-runs idempotent belongs in the converters (`mail2eml.py`
 naming, `mail2mbox.py --append`), so it is listed as R3c.
 
+Fixed in R3c: both converters skip a message whose exact output is already in the target
+(EML: a file with the same bytes in the destination directory; mbox `--append`: an entry with
+the same payload). Overwrite-mode mbox was already idempotent. Tests:
+`tests/test_idempotent_reruns.py`.
+
 ## 7. Concurrent batch runs (Medium, R3a)
 
 There is no lock on the checkpoint, the report or the targets. Each `run_batch` keeps its

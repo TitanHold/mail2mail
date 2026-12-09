@@ -80,6 +80,32 @@ def fits_limits(count_in_dir: int, bytes_in_dir: int, incoming_size: int, max_pe
     return True
 
 
+def _existing_eml_digests(dest_folder: str) -> Dict[str, List[str]]:
+    """Map SHA-256 of each .eml file already in dest_folder to the paths holding those bytes.
+
+    Used so that running the same conversion again (or resuming one) skips messages
+    whose exact output is already on disk instead of writing a second copy (ROADMAP R3c).
+    A list per digest keeps identical messages that occur several times in the source:
+    each existing copy accounts for one occurrence.
+    """
+    digests: Dict[str, List[str]] = {}
+    try:
+        names = sorted(os.listdir(win_long_path(dest_folder)))
+    except OSError:
+        return digests
+    for fn in names:
+        if not fn.lower().endswith(".eml"):
+            continue
+        path = os.path.join(dest_folder, fn)
+        try:
+            with open(win_long_path(path), "rb") as f:
+                digest = hashlib.sha256(f.read()).hexdigest()
+        except OSError:
+            continue
+        digests.setdefault(digest, []).append(path)
+    return digests
+
+
 def _next_eml_index(dest_folder: str) -> int:
     """Return the highest existing numeric .eml index in dest_folder so collisions append cleanly."""
     max_idx = 0
@@ -138,6 +164,7 @@ def export_to_eml(
     dir_bytes: Dict[str, int] = {}
     active_part: Dict[str, int] = {}
     folder_indices: Dict[str, int] = {}
+    existing_by_dir: Dict[str, Dict[str, List[str]]] = {}
 
     seen_keys: Set[str] = set()
     seen_mid_signatures: Dict[str, Tuple[str, str, str]] = {}
@@ -413,6 +440,43 @@ def export_to_eml(
                 b = dir_bytes.get(dest_dir, 0)
 
             ensure_dir(dest_dir)
+
+            # R3c: a file with exactly these bytes from an earlier run is already here.
+            if dest_dir not in existing_by_dir:
+                existing_by_dir[dest_dir] = _existing_eml_digests(dest_dir)
+            present = existing_by_dir[dest_dir].get(hashlib.sha256(out_bytes).hexdigest())
+            if present:
+                existing_path = present.pop(0)
+                # Count it where it lies so directory limits place later messages as before.
+                dir_counts[dest_dir] = c + 1
+                dir_bytes[dest_dir] = b + size
+                skipped += 1
+                skipped_duplicate += 1
+                if logger and logger.audit_log_path:
+                    logger.record_message(AuditRecord(
+                        timestamp=datetime.now(timezone.utc).isoformat(),
+                        status="SKIPPED_DUPLICATE",
+                        source_file=rec.source_name,
+                        source_folder=folder_display,
+                        target_location=existing_path,
+                        message_id=safe_get_header(msg, "Message-ID", ""),
+                        subject=safe_get_header(msg, "Subject", "(no subject)"),
+                        date=safe_get_header(msg, "Date", ""),
+                        sender=safe_get_header(msg, "From", ""),
+                        recipients="; ".join(safe_get_all_headers(msg, "To")),
+                        size_bytes=size,
+                        attachment_count=count_message_attachments(raw),
+                        sha256=compute_sha256(raw),
+                        notes="Identical message already present in target (earlier run)",
+                    ))
+                if state and state.is_active:
+                    state.record_success(
+                        mid=mid,
+                        sha256=sha if sha else compute_sha256(raw),
+                        source_file=rec.source_name,
+                        folder=folder_display,
+                    )
+                continue
 
             if naming == "index":
                 if dest_dir not in folder_indices:
