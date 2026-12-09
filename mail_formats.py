@@ -750,6 +750,9 @@ class MailRecord:
     flags: Dict[str, bool] = field(default_factory=dict)
     native_msg_path: Optional[str] = None
     file_mtime: Optional[float] = None
+    # Set when the source item could not be read; raw_bytes is then empty. Only
+    # returned by iter_mail_records(..., include_errors=True).
+    error: Optional[str] = None
 
 
 def default_flags(
@@ -2491,19 +2494,27 @@ def _iter_records_from_bytes(
 
     if low.endswith(".msg") or fmt == "msg":
         try:
-            raw, flags = parse_msg_bytes(data)
-            if raw and (include_deleted or not flags.get("is_deleted", False)):
-                yield MailRecord(
-                    raw_bytes=raw,
-                    folder_parts=list(folder_parts),
-                    source_name=filename,
-                    is_deleted=flags.get("is_deleted", False),
-                    flags=flags,
-                    native_msg_path=native_msg_path,
-                    file_mtime=file_mtime,
-                )
-        except Exception:
-            pass
+            raw, flags = parse_msg_bytes(data, strict=True)
+        except Exception as exc:
+            yield MailRecord(
+                raw_bytes=b"",
+                folder_parts=list(folder_parts),
+                source_name=filename,
+                native_msg_path=native_msg_path,
+                file_mtime=file_mtime,
+                error=_describe_read_error("Unreadable Outlook .msg file", exc),
+            )
+            return
+        if raw and (include_deleted or not flags.get("is_deleted", False)):
+            yield MailRecord(
+                raw_bytes=raw,
+                folder_parts=list(folder_parts),
+                source_name=filename,
+                is_deleted=flags.get("is_deleted", False),
+                flags=flags,
+                native_msg_path=native_msg_path,
+                file_mtime=file_mtime,
+            )
         return
 
     if fmt == "mmdf":
@@ -2990,18 +3001,26 @@ def iter_file_records(
         try:
             with open(lp, "rb") as fp:
                 data = fp.read()
-            yield from _iter_records_from_bytes(
-                data,
-                default_folder,
-                fname,
-                include_deleted=include_deleted,
-                ext_flags=ext_flags,
+        except OSError as exc:
+            yield MailRecord(
+                raw_bytes=b"",
+                folder_parts=list(default_folder),
+                source_name=fname,
                 native_msg_path=os.path.abspath(file_path),
-                parse_gmail=parse_gmail,
                 file_mtime=file_mtime,
+                error=_describe_read_error("Could not read .msg file", exc),
             )
-        except OSError:
-            pass
+            return
+        yield from _iter_records_from_bytes(
+            data,
+            default_folder,
+            fname,
+            include_deleted=include_deleted,
+            ext_flags=ext_flags,
+            native_msg_path=os.path.abspath(file_path),
+            parse_gmail=parse_gmail,
+            file_mtime=file_mtime,
+        )
         return
 
     if low.endswith((".emlx", ".partial.emlx")) or fmt == "emlx":
@@ -3055,7 +3074,28 @@ def iter_file_records(
             pass
 
 
+def _describe_read_error(what: str, exc: BaseException) -> str:
+    detail = _sanitize_header_value(str(exc))[:200]
+    return f"{what} ({type(exc).__name__}{': ' + detail if detail else ''})"
+
+
 def iter_mail_records(
+    src_path: str,
+    include_deleted: bool = False,
+    parse_gmail: bool = True,
+    include_errors: bool = False,
+) -> Iterator[MailRecord]:
+    """
+    Iterate over every message in `src_path` (see _iter_mail_records_all).
+    With include_errors=True, items that could not be read are also yielded, as
+    records with an empty raw_bytes and `error` set, so callers can report them.
+    """
+    for rec in _iter_mail_records_all(src_path, include_deleted=include_deleted, parse_gmail=parse_gmail):
+        if rec.error is None or include_errors:
+            yield rec
+
+
+def _iter_mail_records_all(
     src_path: str,
     include_deleted: bool = False,
     parse_gmail: bool = True,

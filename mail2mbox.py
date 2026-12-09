@@ -404,7 +404,7 @@ def export_to_mbox(
     pending_progress_bytes = 0
 
     try:
-        for idx, rec in enumerate(iter_mail_records(src_path, include_deleted=True, parse_gmail=parse_gmail), 1):
+        for idx, rec in enumerate(iter_mail_records(src_path, include_deleted=True, parse_gmail=parse_gmail, include_errors=True), 1):
             if has_pending_progress:
                 progress.update(
                     delta=1,
@@ -425,6 +425,20 @@ def export_to_mbox(
             pending_progress_bytes = raw_len
             has_pending_progress = True
             folder_display = os.sep.join(rec.folder_parts) if rec.folder_parts else "Root"
+            if rec.error:
+                skipped += 1
+                failed += 1
+                if logger:
+                    logger.error(f"Could not read {rec.source_name}: {rec.error}")
+                    logger.record_failure(
+                        source_file=rec.source_name,
+                        source_folder=folder_display,
+                        message_id="",
+                        subject="",
+                        error_type="SourceReadError",
+                        error_details=rec.error,
+                    )
+                continue
             if not raw_bytes:
                 skipped += 1
                 failed += 1

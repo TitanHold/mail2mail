@@ -1233,7 +1233,7 @@ def main(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> None:
 
     try:
         logger.info(f"Source: {src} | Estimated size: {total_bytes / 1e9:,.2f} GB")
-        for rec in iter_mail_records(src, include_deleted=True, parse_gmail=not args.no_gmail_labels):
+        for rec in iter_mail_records(src, include_deleted=True, parse_gmail=not args.no_gmail_labels, include_errors=True):
             if has_pending_progress:
                 pst_short = os.path.basename(current_pst) if current_pst else "-"
                 progress.update(
@@ -1257,6 +1257,19 @@ def main(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> None:
             processed += 1
             done_bytes += sz
             folder_display = os.sep.join(rec.folder_parts) if rec.folder_parts else "Root"
+            if rec.error:
+                # Counted as failed: the summary's failed total is skips not in any other category.
+                skipped += 1
+                logger.error(f"Could not read {rec.source_name}: {rec.error}")
+                logger.record_failure(
+                    source_file=rec.source_name,
+                    source_folder=folder_display,
+                    message_id="",
+                    subject="",
+                    error_type="SourceReadError",
+                    error_details=rec.error,
+                )
+                continue
 
             # 1. Folder Inclusion / Exclusion Rule Filtering
             if not folder_filter.matches(rec.folder_parts):
