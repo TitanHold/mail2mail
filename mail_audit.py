@@ -35,6 +35,7 @@ from mail_formats import (
     win_long_path,
 )
 from mail_progress import CliProgressTracker, estimate_workload, format_duration
+import re
 
 
 from mail_io_utils import CSV_FORMULA_PREFIXES as _CSV_FORMULA_PREFIXES, csv_formula_safe_str
@@ -59,7 +60,7 @@ def _unescape_csv_cell(value: str) -> str:
 @dataclass
 class AuditRecord:
     timestamp: str
-    status: str  # SUCCESS, SKIPPED_DATE, SKIPPED_DELETED, SKIPPED_OVERSIZED, SKIPPED_DUPLICATE, FAILED
+    status: str  # SUCCESS, DEGRADED, SKIPPED_DATE, SKIPPED_DELETED, SKIPPED_OVERSIZED, SKIPPED_DUPLICATE, FAILED
     source_file: str
     source_folder: str
     target_location: str
@@ -91,6 +92,65 @@ class AuditRecord:
             "notes": self.notes,
         }
 
+
+
+def message_content_profile(raw: bytes) -> Tuple[int, int, int]:
+    """
+    (body parts, attachments, total decoded attachment bytes) of an RFC 5322 message.
+    A part counts as an attachment when it is marked as one or carries a filename;
+    other non-multipart parts count as body parts.
+    """
+    msg = email.message_from_bytes(raw, policy=policy.compat32)
+    bodies = attachments = att_bytes = 0
+    for part in msg.walk():
+        if part.is_multipart():
+            continue
+        disposition = (part.get("Content-Disposition") or "").split(";", 1)[0].strip().lower()
+        if disposition == "attachment" or part.get_filename():
+            attachments += 1
+            payload = part.get_payload(decode=True)
+            att_bytes += len(payload) if isinstance(payload, bytes) else 0
+        else:
+            bodies += 1
+    return bodies, attachments, att_bytes
+
+
+_MBOXRD_UNESCAPE_RE = re.compile(rb"^>(>*From )", re.MULTILINE)
+
+
+def mboxrd_entry_to_message(entry: bytes) -> bytes:
+    """Undo mboxrd framing: drop the envelope line and unescape '>From ' lines in the body."""
+    if entry.startswith(b"From "):
+        nl = entry.find(b"\n")
+        entry = entry[nl + 1:] if nl != -1 else b""
+    sep = entry.find(b"\n\n")
+    if sep == -1:
+        return entry
+    return entry[: sep + 2] + _MBOXRD_UNESCAPE_RE.sub(rb"\1", entry[sep + 2:])
+
+
+def compare_message_content(source: bytes, output: bytes) -> Optional[str]:
+    """
+    Compare what a converter read with what it wrote. Returns None when body parts,
+    attachment count and attachment bytes all match, else a short reason.
+    Never raises: an unparseable output is itself reported as a difference.
+    """
+    try:
+        src = message_content_profile(source)
+    except Exception:
+        return None  # nothing reliable to compare against
+    try:
+        out = message_content_profile(output)
+    except Exception as exc:
+        return f"output could not be parsed ({type(exc).__name__})"
+    reasons = []
+    if src[0] != out[0]:
+        reasons.append(f"body parts {src[0]} -> {out[0]}")
+    if src[1] != out[1]:
+        reasons.append(f"attachments {src[1]} -> {out[1]}")
+    if src[2] != out[2]:
+        reasons.append(f"attachment bytes {src[2]:,} -> {out[2]:,}")
+    return "; ".join(reasons) or None
 
 class AuditLogger:
     """
@@ -319,6 +379,7 @@ class AuditLogger:
         skipped_state: int = 0,
         interrupted: bool = False,
         interruption_reason: str = "",
+        degraded: int = 0,
     ) -> None:
         elapsed = max(time.time() - start_time, 1e-6)
         rate = exported / elapsed
@@ -351,6 +412,8 @@ class AuditLogger:
         if skipped_state > 0:
             lines.append(f"  Skipped (Delta / State): {skipped_state:,}")
         lines.append(f"  Failed / Errors:     {failed:,}")
+        if degraded > 0:
+            lines.append(f"  Degraded (content lost or changed): {degraded:,}  -- saved, see audit log")
         if total_scanned == 0 and not interrupted:
             # An empty result usually means a wrong path or an unrecognised layout,
             # not an empty mailbox; never let it pass as a clean run.

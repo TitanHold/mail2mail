@@ -55,7 +55,7 @@ worked one per pull request, by people or by scheduled Claude runs.
   the audit with the error, instead of an empty message. After: F1.
 - [x] F3 `.olm` reader: an XML file that fails to parse is reported in the audit
   instead of skipped silently. After: F1.
-- [ ] F4 Audit DEGRADED status: compare body parts, attachment count and total
+- [x] F4 Audit DEGRADED status: compare body parts, attachment count and total
   attachment bytes between each source message and its output; a mismatch is
   DEGRADED with a reason, counted separately in the summary.
 - [ ] F5 Exit non-zero when any message is FAILED or DEGRADED, unless
