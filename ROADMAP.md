@@ -67,7 +67,7 @@ worked one per pull request, by people or by scheduled Claude runs.
   fallback. Reproduced: a truncated `.mbox.gz` saved 2 of 5 messages and a damaged
   `.zip` 1 of 5, both reported as 100% saved. See `docs/error-handling.md`.
   After: F1.
-- [ ] F8 Zip and `.olm` archives: a member that fails to read or decompress, or a
+- [x] F8 Zip and `.olm` archives: a member that fails to read or decompress, or a
   nested mailbox that fails to parse, is reported instead of skipped. After: F1.
 - [ ] F9 PST writer: failures setting read state, flags, sent date or the target
   folder are reported as DEGRADED. After: F4.

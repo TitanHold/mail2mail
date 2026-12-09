@@ -2646,20 +2646,30 @@ def iter_zip_or_olm_records(
                 continue
 
             if fname.lower().endswith((".mbox", ".mbx")):
+                read = 0
                 try:
                     with zf.open(member, "r") as fp:
                         bounded_fp = _BoundedStream(fp, MAX_ARCHIVE_ENTRY_BYTES, label=member, budget=budget)
-                        yield from iter_mbox_stream(
+                        for rec in iter_mbox_stream(
                             bounded_fp,
                             folder_parts,
                             os.path.splitext(fname)[0],
                             include_deleted=include_deleted,
                             parse_gmail=parse_gmail,
-                        )
+                        ):
+                            read += 1
+                            yield rec
                 except ArchiveSizeLimitError:
                     raise
-                except Exception:
-                    pass
+                except Exception as exc:
+                    yield MailRecord(
+                        raw_bytes=b"",
+                        folder_parts=list(folder_parts),
+                        source_name=norm,
+                        error=_describe_read_error(
+                            f"Unreadable mailbox in archive; {read} message(s) read before the error", exc
+                        ),
+                    )
                 continue
 
             try:
@@ -2672,7 +2682,13 @@ def iter_zip_or_olm_records(
                 budget[0] -= len(data)
             except ArchiveSizeLimitError:
                 raise
-            except Exception:
+            except Exception as exc:
+                yield MailRecord(
+                    raw_bytes=b"",
+                    folder_parts=list(folder_parts),
+                    source_name=norm,
+                    error=_describe_read_error("Unreadable archive member", exc),
+                )
                 continue
             if not data:
                 continue
