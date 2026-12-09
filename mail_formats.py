@@ -1755,7 +1755,10 @@ def iter_olm_records(
 
             att_list_el = em_el.find("OPFMessageCopyAttachmentList")
             if att_list_el is not None:
-                for att_el in att_list_el.findall(".//attachment"):
+                # Outlook for Mac writes each attachment as <messageAttachment>; <attachment>
+                # is also accepted for archives produced by other tools.
+                att_elems = att_list_el.findall(".//messageAttachment") + att_list_el.findall(".//attachment")
+                for att_el in att_elems:
                     att_url = att_el.attrib.get("OPFAttachmentURL") or ""
                     att_data = _read_olm_attachment(att_url)
                     if att_data is None:
