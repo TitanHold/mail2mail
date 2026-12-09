@@ -492,3 +492,61 @@ test('JMAP API proxy injects server-side Bearer token, blocks cross-origin calls
     });
   }
 });
+
+function getWithHost(
+  baseUrl: string,
+  pathName: string,
+  hostHeader: string
+): Promise<{ status: number; body: string }> {
+  const url = new URL(pathName, baseUrl);
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      { hostname: url.hostname, port: url.port, path: url.pathname + url.search, method: 'GET', headers: { Host: hostHeader } },
+      (res) => {
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => (body += chunk));
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, body }));
+      }
+    );
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+test('foreign Host headers are refused (DNS rebinding protection)', async () => {
+  const fixture = await createServerFixture();
+  try {
+    for (const host of ['attacker.example', 'attacker.example:3000', '192.168.1.20:3000']) {
+      const res = await getWithHost(fixture.baseUrl, '/api/jmap-logs', host);
+      assert.equal(res.status, 403, `Host ${JSON.stringify(host)} should be refused`);
+      assert.doesNotMatch(res.body, /\.jsonl/);
+    }
+    for (const host of ['localhost:3000', '127.0.0.1', '[::1]:3000', 'LOCALHOST']) {
+      const res = await getWithHost(fixture.baseUrl, '/api/jmap-logs', host);
+      assert.equal(res.status, 200, `Host ${JSON.stringify(host)} should be accepted`);
+    }
+  } finally {
+    await fixture.close();
+  }
+});
+
+test('allowedHosts adds extra accepted Host names', async () => {
+  const fixture = await createServerFixture({ allowedHosts: ['mail2mail.lan'] });
+  try {
+    assert.equal((await getWithHost(fixture.baseUrl, '/health', 'mail2mail.lan:3000')).status, 200);
+    assert.equal((await getWithHost(fixture.baseUrl, '/health', 'other.lan')).status, 403);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test('hostnameFromHostHeader strips ports and IPv6 brackets', async () => {
+  const { hostnameFromHostHeader } = await import('../server');
+  assert.equal(hostnameFromHostHeader('Example.COM:8080'), 'example.com');
+  assert.equal(hostnameFromHostHeader('[::1]:3000'), '::1');
+  assert.equal(hostnameFromHostHeader('127.0.0.1'), '127.0.0.1');
+  assert.equal(hostnameFromHostHeader('::1'), '::1');
+  assert.equal(hostnameFromHostHeader(''), null);
+  assert.equal(hostnameFromHostHeader(undefined), null);
+});
