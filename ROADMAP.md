@@ -41,7 +41,7 @@ worked one per pull request, by people or by scheduled Claude runs.
 
 ### Fail loudly (plan Phase 2)
 
-- [ ] F1 Inventory every broad `except Exception` in `mail_formats.py`,
+- [x] F1 Inventory every broad `except Exception` in `mail_formats.py`,
   `mail_rtf.py`, `mail2eml.py`, `mail2mbox.py` and `mail2pst.py` into
   `docs/error-handling.md`, each with a decision: handle, report, or keep with a
   reason. Code changes come in later items.
@@ -55,6 +55,18 @@ worked one per pull request, by people or by scheduled Claude runs.
 - [ ] F5 Exit non-zero when any message is FAILED or DEGRADED, unless
   `--allow-partial` is passed. After: F4.
 - [ ] F6 Warn when a source yields no messages.
+- [ ] F7 Damaged archives: an error part-way through a `.gz`, `.bz2`, `.xz`,
+  `.zip`, `.olm` or `.tar` source is reported in the audit with how many messages
+  were read, and never falls through to other format branches or the raw-bytes
+  fallback. Reproduced: a truncated `.mbox.gz` saved 2 of 5 messages and a damaged
+  `.zip` 1 of 5, both reported as 100% saved. See `docs/error-handling.md`.
+  After: F1.
+- [ ] F8 Zip and `.olm` archives: a member that fails to read or decompress, or a
+  nested mailbox that fails to parse, is reported instead of skipped. After: F1.
+- [ ] F9 PST writer: failures setting read state, flags, sent date or the target
+  folder are reported as DEGRADED. After: F4.
+- [ ] F10 PST reader: folders, messages and attachments that fail to read are
+  reported instead of skipped. After: F1.
 
 ### Review the 8 December additions (plan Phase 4)
 
