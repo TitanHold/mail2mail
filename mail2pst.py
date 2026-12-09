@@ -520,11 +520,18 @@ def populate_mailitem(
     flags=None,
     out_dir: Optional[str] = None,
     is_draft: bool = False,
+    issues: Optional[List[str]] = None,
 ) -> int:
     """
     Populate an Outlook MailItem from a parsed email.message.Message and raw bytes,
     then call mail_item.Save(). Returns the number of attached files.
+    If `issues` is given, properties that could not be set are appended to it.
     """
+
+    def _note(text: str) -> None:
+        if issues is not None:
+            issues.append(text)
+
     pa = mail_item.PropertyAccessor
 
     # 1. Basic OOM fields (clamp Subject to Outlook COM's 250-char boundary)
@@ -586,15 +593,15 @@ def populate_mailitem(
 
     try:
         mail_item.UnRead = not is_read
-    except Exception:
-        pass
+    except Exception as exc:
+        _note(f"read state not set ({type(exc).__name__})")
 
     if is_flagged:
         try:
             mail_item.FlagStatus = 2  # olFlagMarked
             mail_item.FlagRequest = "Follow up"
-        except Exception:
-            pass
+        except Exception as exc:
+            _note(f"follow-up flag not set ({type(exc).__name__})")
 
     # 4. Low-level MAPI properties set after Body/HTMLBody so OOM body sync does not reset them
     raw_headers_text = build_headers_text(msg_bytes)
@@ -613,16 +620,19 @@ def populate_mailitem(
     if dt is not None:
         try:
             utc_dt = to_mapi_utc(pa, dt)
-            set_prop(pa, PR_MESSAGE_DELIVERY_TIME, utc_dt)
-            set_prop(pa, PR_CLIENT_SUBMIT_TIME, utc_dt)
+            if not set_prop(pa, PR_MESSAGE_DELIVERY_TIME, utc_dt):
+                _note("received date not set")
+            if not set_prop(pa, PR_CLIENT_SUBMIT_TIME, utc_dt):
+                _note("sent date not set")
             set_prop(pa, PR_CREATION_TIME, utc_dt)
             set_prop(pa, PR_LAST_MODIFICATION_TIME, utc_dt)
             try:
+                # Read-only in the Outlook object model; the MAPI submit time above is what counts.
                 mail_item.SentOn = utc_dt
             except Exception:
                 pass
-        except Exception:
-            pass
+        except Exception as exc:
+            _note(f"dates not set ({type(exc).__name__})")
 
     # 5. MAPI Message Flags (clear MSGFLAG_UNSENT for received/sent mail so Outlook
     # does not treat them as drafts or override the received date with the import date)
@@ -645,7 +655,8 @@ def populate_mailitem(
     if att_count > 0:
         cur_flags |= MSGFLAG_HASATTACH
 
-    set_prop(pa, PR_MESSAGE_FLAGS, cur_flags)
+    if not set_prop(pa, PR_MESSAGE_FLAGS, cur_flags):
+        _note("message flags not set (Outlook may show it as unsent or unread)")
 
     if is_replied:
         set_prop(pa, PR_LAST_VERB_EXECUTED, 102)
@@ -1201,6 +1212,7 @@ def main(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> None:
     if progress.enabled:
         progress.render_initial_estimate(detail="starting...")
     processed = 0
+    degraded = 0
     imported = 0
     skipped = 0
     skipped_date = 0
@@ -1473,6 +1485,7 @@ def main(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> None:
                     except Exception:
                         pass
                 item = None
+                item_issues: List[str] = []
                 att_count = 0
                 if rec.native_msg_path and os.path.isfile(win_long_path(rec.native_msg_path)):
                     try:
@@ -1496,8 +1509,13 @@ def main(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> None:
                             flags=merged_flags,
                             out_dir=out_dir,
                             is_draft=is_draft,
+                            issues=item_issues,
                         )
                     except Exception as pop_err:
+                        item_issues.append(
+                            f"stored as the original message attached to a placeholder item "
+                            f"(Outlook could not convert it: {type(pop_err).__name__})"
+                        )
                         # Zero-Data-Loss Fallback Preservation:
                         # If complex MIME body/header formatting fails in Outlook COM, preserve the
                         # original message intact as an attached source file with original timestamps.
@@ -1547,15 +1565,19 @@ def main(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> None:
                             moved = item.Move(dest)
                             moved.Save()
                             del moved
-                    except Exception:
-                        pass
+                    except Exception as move_err:
+                        item_issues.append(f"could not be moved to folder {rel_dir} ({type(move_err).__name__})")
 
                 del item
                 imported += 1
+                if item_issues:
+                    degraded += 1
+                    logger.warn(f"Saved {rec.source_name} with problems: {'; '.join(item_issues)}")
                 if logger and logger.audit_log_path:
                     logger.record_message(AuditRecord(
                         timestamp=datetime.now(timezone.utc).isoformat(),
-                        status="SUCCESS",
+                        status="DEGRADED" if item_issues else "SUCCESS",
+                        notes="; ".join(item_issues),
                         source_file=rec.source_name,
                         source_folder=folder_display,
                         target_location=f"{pst_path}::{rel_dir}",
@@ -1647,6 +1669,7 @@ def main(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> None:
 
         if processed > 0 or not shutdown.is_interrupted:
             logger.print_reconciliation_summary(
+                degraded=degraded,
                 source=src,
                 target=single_pst_path or out_dir,
                 start_time=start_wall,
@@ -1684,6 +1707,7 @@ def main(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> None:
         )
         if processed > 0:
             logger.print_reconciliation_summary(
+                degraded=degraded,
                 source=src,
                 target=single_pst_path or out_dir,
                 start_time=start_wall,
