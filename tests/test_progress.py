@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from email.message import EmailMessage
 from unittest import mock
@@ -867,6 +868,22 @@ class TestCliEndToEndPredictiveEta(unittest.TestCase):
             parsed_nh = json.loads(res_no_hist.stdout)
             self.assertFalse(parsed_nh["predictive_eta"]["used_historical_throughput"])
             self.assertFalse(os.path.exists(unused_hist))
+
+
+class TestDefaultClockResolution(unittest.TestCase):
+    """Fast runs must measure a non-zero duration on every platform.
+
+    time.monotonic() on Windows before Python 3.13 advances in ~15.6 ms steps, so a
+    sub-tick conversion measured 0 s and its ETA history was silently skipped (the
+    intermittent Windows failure of test_conversion_cli_eta_history_and_no_eta_history).
+    """
+
+    def test_default_clocks_are_high_resolution(self):
+        tracker = CliProgressTracker(total=1, label="t", operation_key="eml", enabled=False)
+        predictor = BatchEtaPredictor([], concurrency=1)
+        self.assertIs(tracker._clock, time.perf_counter)
+        self.assertIs(predictor._clock, time.perf_counter)
+        self.assertLessEqual(time.get_clock_info("perf_counter").resolution, 1e-3)
 
 
 if __name__ == "__main__":
