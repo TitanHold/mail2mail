@@ -54,7 +54,7 @@ worked one per pull request, by people or by scheduled Claude runs.
   DEGRADED with a reason, counted separately in the summary.
 - [ ] F5 Exit non-zero when any message is FAILED or DEGRADED, unless
   `--allow-partial` is passed. After: F4.
-- [ ] F6 Warn when a source yields no messages.
+- [x] F6 Warn when a source yields no messages.
 
 ### Review the 8 December additions (plan Phase 4)
 

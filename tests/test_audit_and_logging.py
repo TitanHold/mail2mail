@@ -285,6 +285,40 @@ class TestAuditAndLogging(unittest.TestCase):
         self.assertNotIn("mid:<fail@example.com>", mixed_completed)
         self.assertNotIn("sha256:" + ("e" * 64), mixed_completed)
 
+    def test_empty_or_unrecognised_source_warns(self):
+        import subprocess
+        script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "mail2mail.py")
+        with tempfile.TemporaryDirectory() as td:
+            empty = os.path.join(td, "empty")
+            junk = os.path.join(td, "junk")
+            os.makedirs(empty)
+            os.makedirs(junk)
+            with open(os.path.join(junk, "notes.txt"), "w", encoding="utf-8") as f:
+                f.write("not a mailbox\n")
+            for src in (empty, junk):
+                for cmd, out in (("eml", os.path.join(td, "out_eml")), ("mbox", os.path.join(td, "out.mbox"))):
+                    res = subprocess.run(
+                        [sys.executable, script, cmd, src, out, "--no-progress", "-q", "--no-eta-history"],
+                        capture_output=True, text=True, timeout=60,
+                    )
+                    self.assertEqual(res.returncode, 0, msg=res.stderr)
+                    self.assertIn("No messages were found", res.stderr, msg=f"{cmd} {src}")
+
+    def test_non_empty_source_does_not_warn(self):
+        buf = io.StringIO()
+        logger = AuditLogger()
+        old = sys.stderr
+        sys.stderr = buf
+        try:
+            logger.print_reconciliation_summary(
+                source="box.mbox", target="out", start_time=0.0, total_scanned=3, exported=3,
+                skipped_date=0, skipped_deleted=0, failed=0,
+            )
+        finally:
+            sys.stderr = old
+            logger.close()
+        self.assertNotIn("No messages were found", buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

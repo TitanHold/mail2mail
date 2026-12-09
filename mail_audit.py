@@ -351,6 +351,13 @@ class AuditLogger:
         if skipped_state > 0:
             lines.append(f"  Skipped (Delta / State): {skipped_state:,}")
         lines.append(f"  Failed / Errors:     {failed:,}")
+        if total_scanned == 0 and not interrupted:
+            # An empty result usually means a wrong path or an unrecognised layout,
+            # not an empty mailbox; never let it pass as a clean run.
+            lines.append("  WARNING: no messages were found in the source. Check the path and")
+            lines.append("           format, for example with `mail2mail inspect <source>`.")
+            self.warn(f"No messages were found in {source}. Check the path and format "
+                      f"(try: mail2mail inspect \"{source}\").")
 
         if extra_details:
             lines.append("-" * 70)
