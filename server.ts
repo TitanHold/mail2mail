@@ -18,6 +18,24 @@ import {
 } from './serverJmapSecurity';
 
 const PORT = Number(process.env.PORT ?? 3000);
+// Loopback by default: the log endpoints expose audit data (subjects, senders,
+// recipients) without authentication. Set HOST to listen on other interfaces.
+const HOST = (process.env.HOST ?? '127.0.0.1').trim() || '127.0.0.1';
+const LOOPBACK_HOSTNAMES = ['localhost', '127.0.0.1', '::1'];
+
+/** Hostname part of a Host header, lower-cased, without port or IPv6 brackets. */
+export function hostnameFromHostHeader(hostHeader: string | undefined): string | null {
+  if (!hostHeader || typeof hostHeader !== 'string') return null;
+  const value = hostHeader.trim().toLowerCase();
+  if (!value) return null;
+  if (value.startsWith('[')) {
+    const end = value.indexOf(']');
+    return end > 1 ? value.slice(1, end) : null;
+  }
+  const colon = value.indexOf(':');
+  if (colon !== -1 && value.indexOf(':', colon + 1) !== -1) return value; // bare IPv6 literal
+  return colon === -1 ? value : value.slice(0, colon);
+}
 const DEFAULT_WORKSPACE_ROOT = path.resolve(process.cwd());
 export const DEFAULT_MAX_LOG_BYTES = 15 * 1024 * 1024; // 15 MB safety ceiling
 const DEFAULT_LIVE_TELEMETRY_FILE = 'samples/jmap_logs/live_telemetry.jsonl';
@@ -520,6 +538,12 @@ export interface CreateAppOptions {
   jmapToken?: string;
   jmapSessionUrl?: string;
   allowLoopbackJmapHttp?: boolean;
+  /**
+   * Extra Host header names accepted besides localhost, 127.0.0.1 and ::1.
+   * Defaults to MAIL2MAIL_ALLOWED_HOSTS (comma-separated). Other Host values are
+   * refused, which blocks DNS-rebinding reads of the unauthenticated endpoints.
+   */
+  allowedHosts?: string[];
 }
 
 export function createApp(options: CreateAppOptions = {}): Express {
@@ -538,8 +562,28 @@ export function createApp(options: CreateAppOptions = {}): Express {
     ...(jmapToken ? [jmapToken] : []),
   ];
 
+  const allowedHostnames = new Set(
+    [
+      ...LOOPBACK_HOSTNAMES,
+      ...(options.allowedHosts ??
+        (process.env.MAIL2MAIL_ALLOWED_HOSTS ?? '').split(',')),
+    ]
+      .map((h) => hostnameFromHostHeader(h.trim()) ?? '')
+      .filter(Boolean)
+  );
+
   const app = express();
   app.disable('x-powered-by');
+  app.use((req: Request, res: Response, next) => {
+    const hostname = hostnameFromHostHeader(req.headers.host);
+    if (!hostname || !allowedHostnames.has(hostname)) {
+      res.status(403).json({
+        error: 'Host header not allowed. Add it to MAIL2MAIL_ALLOWED_HOSTS to serve this name.',
+      });
+      return;
+    }
+    next();
+  });
   app.use(express.json({ limit: '2mb' }));
 
   app.use('/api', (_req: Request, res: Response, next) => {
@@ -922,8 +966,13 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`mail2mail JMAP analytics server listening on http://0.0.0.0:${PORT}`);
+  app.listen(PORT, HOST, () => {
+    console.log(`mail2mail JMAP analytics server listening on http://${HOST.includes(':') ? `[${HOST}]` : HOST}:${PORT}`);
+    if (!LOOPBACK_HOSTNAMES.includes(HOST.toLowerCase())) {
+      console.warn(
+        `[WARN] Listening on ${HOST}: log and batch-queue endpoints need no token and are reachable from other machines.`
+      );
+    }
   });
 }
 

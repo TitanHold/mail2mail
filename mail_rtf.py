@@ -110,8 +110,10 @@ _SKIP_DESTINATIONS = {
     b"footer", b"headerl", b"headerr", b"footerl", b"footerr", b"footnote",
     b"listtable", b"listoverridetable", b"revtbl", b"rsidtbl", b"generator",
     b"xmlnstbl", b"themedata", b"colorschememapping", b"latentstyles", b"datastore",
-    b"filetbl", b"bkmkstart", b"bkmkend", b"field", b"fldinst",
+    b"filetbl", b"bkmkstart", b"bkmkend", b"fldinst",
 }
+# \field itself is not skipped: its \fldrslt group holds the visible result (a
+# hyperlink's display text, for example); only the \fldinst instruction is dropped.
 _CHAR_WORDS = {
     b"par": "\r\n", b"line": "\r\n", b"tab": "\t", b"lquote": "\u2018",
     b"rquote": "\u2019", b"ldblquote": "\u201c", b"rdblquote": "\u201d",

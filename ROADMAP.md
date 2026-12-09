@@ -6,6 +6,12 @@ worked one per pull request, by people or by scheduled Claude runs.
 ## How to pick and do an item
 
 1. Start from the latest `main`.
+   - **Repair first.** If an open pull request whose branch starts with `roadmap/`
+     cannot merge cleanly into `main` (GitHub reports `mergeable: false`), fix that
+     one instead of picking new work: check out its branch, merge `main` into it,
+     resolve the conflicts (in `ROADMAP.md`, keep every item and every tick from
+     both sides), run the full test suite, push, comment on the pull request with
+     what was resolved, and stop.
 2. List open pull requests. An item is **taken** if an open PR's branch starts
    with `roadmap/<ID>-`.
 3. Pick the first item, top to bottom, that is unticked, not taken, not marked
@@ -34,14 +40,14 @@ worked one per pull request, by people or by scheduled Claude runs.
 
 ### Start now
 
-- [ ] S1 RTF plain-text bodies keep hyperlink display text. `mail_rtf.py` skips
+- [x] S1 RTF plain-text bodies keep hyperlink display text. `mail_rtf.py` skips
   the whole `\field` group, losing `\fldrslt` text such as "click here". Keep the
   result text, drop the instruction.
-- [ ] S2 Flaky Windows CI test for ETA history. In PR #9.
+- [x] S2 Flaky Windows CI test for ETA history (clock resolution). PR #9.
 
 ### Fail loudly (plan Phase 2)
 
-- [ ] F1 Inventory every broad `except Exception` in `mail_formats.py`,
+- [x] F1 Inventory every broad `except Exception` in `mail_formats.py`,
   `mail_rtf.py`, `mail2eml.py`, `mail2mbox.py` and `mail2pst.py` into
   `docs/error-handling.md`, each with a decision: handle, report, or keep with a
   reason. Code changes come in later items.
@@ -55,12 +61,31 @@ worked one per pull request, by people or by scheduled Claude runs.
 - [ ] F5 Exit non-zero when any message is FAILED or DEGRADED, unless
   `--allow-partial` is passed. After: F4.
 - [x] F6 Warn when a source yields no messages.
+- [ ] F7 Damaged archives: an error part-way through a `.gz`, `.bz2`, `.xz`,
+  `.zip`, `.olm` or `.tar` source is reported in the audit with how many messages
+  were read, and never falls through to other format branches or the raw-bytes
+  fallback. Reproduced: a truncated `.mbox.gz` saved 2 of 5 messages and a damaged
+  `.zip` 1 of 5, both reported as 100% saved. See `docs/error-handling.md`.
+  After: F1.
+- [ ] F8 Zip and `.olm` archives: a member that fails to read or decompress, or a
+  nested mailbox that fails to parse, is reported instead of skipped. After: F1.
+- [ ] F9 PST writer: failures setting read state, flags, sent date or the target
+  folder are reported as DEGRADED. After: F4.
+- [ ] F10 PST reader: folders, messages and attachments that fail to read are
+  reported instead of skipped. After: F1.
 
 ### Review the 8 December additions (plan Phase 4)
 
-- [ ] R1 Security review of `server.ts`, `serverAuth.ts` and
+- [x] R1 Security review of `server.ts`, `serverAuth.ts` and
   `serverJmapSecurity.ts`: what listens where, authentication, file access
   scope, credential storage.
+- [ ] R1a Dashboard log endpoints require authentication: `/api/jmap-logs*` and
+  `/api/batch-queues*` currently need no token and return audit data (subjects,
+  senders, recipients). Give the dashboard a way to authenticate, then require it.
+  See `docs/reviews/R1-server-security.md`.
+- [ ] R1b JMAP proxy allows only read methods (`*/get`, `*/query`, `*/changes`,
+  `*/queryChanges`) unless an explicit option enables writes.
+- [ ] R1c Run `npm run test:ui-logic` (server and `src/utils` tests) in CI.
 - [ ] R2 Review `mail_validate.py`: does it check against the format
   specifications or only against mail2mail's own output?
 - [ ] R3 Review `mail_batch.py`: resume after a crash, running twice, concurrent
