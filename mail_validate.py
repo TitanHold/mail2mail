@@ -49,6 +49,7 @@ import gzip
 import hashlib
 import json
 import lzma
+import mailbox
 import os
 import plistlib
 import quopri
@@ -1274,7 +1275,85 @@ def _validate_archive_file(
     return total_msgs, valid_msgs
 
 
-def _extract_message_fingerprint(raw_bytes: bytes) -> Dict[str, Any]:
+def _header_marked_deleted(raw: bytes) -> bool:
+    """Deleted per the Status/X-Status/X-Mozilla-Status headers (mail2mail's skip policy, not its parsing)."""
+    try:
+        flags, _has = mail_formats.extract_flags_from_headers(raw)
+        return bool(flags.get("is_deleted"))
+    except Exception:
+        return False
+
+
+_INDEPENDENT_READER = "independent (Python standard library mailbox/email)"
+_MAIL2MAIL_READER = "mail2mail readers"
+
+
+def _stdlib_attachment_count(raw_bytes: bytes) -> int:
+    """Attachment count using only the standard library email parser (no mail2mail code)."""
+    msg = email.message_from_bytes(raw_bytes, policy=email.policy.compat32)
+    count = 0
+    for part in msg.walk():
+        if part.is_multipart():
+            continue
+        disposition = (part.get("Content-Disposition") or "").split(";", 1)[0].strip().lower()
+        if disposition == "attachment" or part.get_filename():
+            count += 1
+    return count
+
+
+def _iter_independent_messages(path: str, include_deleted: bool = True) -> Optional[List[bytes]]:
+    """
+    Read every message in `path` with Python's standard library only, for formats it
+    supports: an mbox file, a Maildir, a single .eml, or a folder tree holding only .eml
+    files. Returns None for anything else (Outlook formats, archives, compressed or mixed
+    sources), where reconciliation falls back to mail2mail's own readers.
+    """
+    try:
+        if os.path.isfile(path):
+            low = path.lower()
+            if low.endswith(".eml"):
+                with open(path, "rb") as f:
+                    return [f.read()]
+            with open(path, "rb") as f:
+                head = f.read(5)
+            if low.endswith((".mbox", ".mbx")) or head == b"From ":
+                box = mailbox.mbox(path, create=False)
+                try:
+                    msgs = [box.get_bytes(key) for key in box.keys()]
+                finally:
+                    box.close()
+                return msgs if include_deleted else [m for m in msgs if not _header_marked_deleted(m)]
+            return None
+        if os.path.isdir(path):
+            if all(os.path.isdir(os.path.join(path, d)) for d in ("cur", "new", "tmp")):
+                box = mailbox.Maildir(path, factory=None, create=False)
+                messages: List[bytes] = []
+                for b in [box] + [box.get_folder(sub) for sub in box.list_folders()]:
+                    for key in b.keys():
+                        if not include_deleted and "T" in b.get_message(key).get_flags():
+                            continue  # Maildir "trashed" flag
+                        messages.append(b.get_bytes(key))
+                return messages
+            emls: List[str] = []
+            for root, dirs, files in os.walk(path):
+                dirs[:] = [d for d in dirs if not d.startswith(".") and d != "_unwritten_messages"]
+                for name in files:
+                    if name.startswith("."):
+                        continue
+                    if not name.lower().endswith(".eml"):
+                        return None  # mixed folder: leave it to mail2mail's readers
+                    emls.append(os.path.join(root, name))
+            out = []
+            for p in sorted(emls):
+                with open(p, "rb") as f:
+                    out.append(f.read())
+            return out
+    except Exception:
+        return None
+    return None
+
+
+def _extract_message_fingerprint(raw_bytes: bytes, independent: bool = False) -> Dict[str, Any]:
     """Extract normalized identity and header metadata for source-vs-target reconciliation."""
     hdr_parser = email.parser.BytesHeaderParser(policy=email.policy.default)
     try:
@@ -1285,7 +1364,7 @@ def _extract_message_fingerprint(raw_bytes: bytes) -> Dict[str, Any]:
     subj = safe_get_header(msg, "Subject", "").strip()
     frm = safe_get_header(msg, "From", "").strip()
     dt_raw = safe_get_header(msg, "Date", "").strip()
-    att_count = count_message_attachments(raw_bytes)
+    att_count = _stdlib_attachment_count(raw_bytes) if independent else count_message_attachments(raw_bytes)
     if mid:
         key = f"mid:{mid}"
     else:
@@ -1315,24 +1394,43 @@ def _reconcile_with_source(
     tgt_total = 0
     unreadable: List[str] = []
 
-    # include_errors: source items the readers could not read must count as not converted,
-    # not vanish from the comparison.
-    for rec in iter_mail_records(source_path, include_deleted=include_deleted, include_errors=True):
-        if rec.error:
-            unreadable.append(f"{rec.source_name}: {rec.error}")
-            continue
+    # Prefer an independent reader on BOTH sides, so a bug in mail2mail's readers cannot
+    # hide the same loss in the source and the converted copy. Mixing readers would
+    # compare differently-normalised messages, so it is both sides or neither.
+    src_independent = _iter_independent_messages(source_path, include_deleted=include_deleted)
+    tgt_independent = (
+        _iter_independent_messages(target_path, include_deleted=include_deleted) if src_independent is not None else None
+    )
+    independent = src_independent is not None and tgt_independent is not None
+    reader = _INDEPENDENT_READER if independent else _MAIL2MAIL_READER
+
+    if independent:
+        source_messages = src_independent
+    else:
+        source_messages = []
+        # include_errors: source items the readers could not read must count as not
+        # converted, not vanish from the comparison.
+        for rec in iter_mail_records(source_path, include_deleted=include_deleted, include_errors=True):
+            if rec.error:
+                unreadable.append(f"{rec.source_name}: {rec.error}")
+                continue
+            source_messages.append(rec.raw_bytes)
+    for raw in source_messages:
         src_total += 1
-        fp = _extract_message_fingerprint(rec.raw_bytes)
+        fp = _extract_message_fingerprint(raw, independent=independent)
         src_map.setdefault(fp["key"], []).append(fp)
         if progress is not None:
-            progress.update(delta=1, bytes_delta=len(rec.raw_bytes), detail=f"source: {src_total:,}")
+            progress.update(delta=1, bytes_delta=len(raw), detail=f"source: {src_total:,}")
 
-    for rec in iter_mail_records(target_path, include_deleted=include_deleted):
+    target_messages = tgt_independent if independent else (
+        rec.raw_bytes for rec in iter_mail_records(target_path, include_deleted=include_deleted)
+    )
+    for raw in target_messages:
         tgt_total += 1
-        fp = _extract_message_fingerprint(rec.raw_bytes)
+        fp = _extract_message_fingerprint(raw, independent=independent)
         tgt_map.setdefault(fp["key"], []).append(fp)
         if progress is not None:
-            progress.update(delta=1, bytes_delta=len(rec.raw_bytes), detail=f"source: {src_total:,} target: {tgt_total:,}")
+            progress.update(delta=1, bytes_delta=len(raw), detail=f"source: {src_total:,} target: {tgt_total:,}")
 
     missing_keys = [k for k in src_map if k not in tgt_map]
     extra_keys = [k for k in tgt_map if k not in src_map]
@@ -1396,7 +1494,7 @@ def _reconcile_with_source(
     collector.add_check(
         "source_reconciliation",
         passed,
-        f"Matched {len(matched_keys)}/{len(src_map)} unique message(s) (source={src_total}, target={tgt_total}, "
+        f"Matched {len(matched_keys)}/{len(src_map)} unique message(s) using {reader} (source={src_total}, target={tgt_total}, "
         f"missing={len(missing_keys)}, unreadable_source={len(unreadable)}, "
         f"fewer_copies={len(fewer_copies)}, attachment_mismatches={attachment_mismatches}).",
     )
@@ -1408,6 +1506,7 @@ def _reconcile_with_source(
         "matched_unique_messages": len(matched_keys),
         "missing_count": len(missing_keys),
         "missing_sample": missing_keys[:10],
+        "reader": reader,
         "unreadable_source_count": len(unreadable),
         "unreadable_source_sample": unreadable[:10],
         "fewer_copies_count": len(fewer_copies),
