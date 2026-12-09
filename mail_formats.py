@@ -2382,21 +2382,28 @@ def _iter_records_from_bytes(
     fmt = _sniff_stream_format(data[:4096])
 
     if low.endswith((".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz")):
+        seen = [0]
         try:
             budget = _ensure_budget(_budget)
-            yield from iter_tar_records(
+            for rec in iter_tar_records(
                 io.BytesIO(data),
                 folder_parts,
                 include_deleted=include_deleted,
                 parse_gmail=parse_gmail,
                 _budget=budget,
                 _depth=_depth + 1,
-            )
+            ):
+                if rec.error is None:
+                    seen[0] += 1
+                yield rec
             return
         except ArchiveSizeLimitError:
             raise
-        except Exception:
-            pass
+        except Exception as exc:
+            if seen[0]:
+                yield _archive_error_record("tar", filename, folder_parts, seen[0], exc)
+                return
+            # Nothing read yet: let the plain compressed-file branch below try it.
 
     if low.endswith((".gz", ".bz2", ".xz")) or fmt in ("gz", "bz2", "xz"):
         try:
@@ -2434,42 +2441,43 @@ def _iter_records_from_bytes(
                 return
         except ArchiveSizeLimitError:
             raise
-        except Exception:
-            pass
+        except Exception as exc:
+            yield _archive_error_record("compressed", filename, folder_parts, 0, exc)
+            return
 
     if low.endswith((".zip", ".olm")) or fmt == "zip":
-        try:
-            budget = _ensure_budget(_budget)
-            yield from iter_zip_or_olm_records(
+        budget = _ensure_budget(_budget)
+        yield from _guard_archive(
+            iter_zip_or_olm_records(
                 io.BytesIO(data),
                 folder_parts,
                 include_deleted=include_deleted,
                 parse_gmail=parse_gmail,
                 _budget=budget,
                 _depth=_depth + 1,
-            )
-            return
-        except ArchiveSizeLimitError:
-            raise
-        except Exception:
-            pass
+            ),
+            "zip",
+            filename,
+            folder_parts,
+        )
+        return
 
     if low.endswith(".tar") or fmt == "tar":
-        try:
-            budget = _ensure_budget(_budget)
-            yield from iter_tar_records(
+        budget = _ensure_budget(_budget)
+        yield from _guard_archive(
+            iter_tar_records(
                 io.BytesIO(data),
                 folder_parts,
                 include_deleted=include_deleted,
                 parse_gmail=parse_gmail,
                 _budget=budget,
                 _depth=_depth + 1,
-            )
-            return
-        except ArchiveSizeLimitError:
-            raise
-        except Exception:
-            pass
+            ),
+            "tar",
+            filename,
+            folder_parts,
+        )
+        return
 
     if low.endswith((".jmap", ".jmap.json")) or fmt == "jmap":
         try:
@@ -2889,24 +2897,34 @@ def iter_file_records(
         return
 
     if low.endswith((".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz")):
-        yield from iter_tar_records(
-            file_path,
-            folder_parts or [],
-            include_deleted=include_deleted,
-            parse_gmail=parse_gmail,
-            _budget=[MAX_ARCHIVE_TOTAL_BYTES],
-            _depth=1,
+        yield from _guard_archive(
+            iter_tar_records(
+                file_path,
+                folder_parts or [],
+                include_deleted=include_deleted,
+                parse_gmail=parse_gmail,
+                _budget=[MAX_ARCHIVE_TOTAL_BYTES],
+                _depth=1,
+            ),
+            "tar",
+            fname,
+            default_folder,
         )
         return
 
     if low.endswith((".zip", ".olm")):
-        yield from iter_zip_or_olm_records(
-            lp,
-            folder_parts or [],
-            include_deleted=include_deleted,
-            parse_gmail=parse_gmail,
-            _budget=[MAX_ARCHIVE_TOTAL_BYTES],
-            _depth=1,
+        yield from _guard_archive(
+            iter_zip_or_olm_records(
+                lp,
+                folder_parts or [],
+                include_deleted=include_deleted,
+                parse_gmail=parse_gmail,
+                _budget=[MAX_ARCHIVE_TOTAL_BYTES],
+                _depth=1,
+            ),
+            "zip",
+            fname,
+            default_folder,
         )
         return
 
@@ -2915,7 +2933,8 @@ def iter_file_records(
         inner_name = os.path.splitext(fname)[0]
         inner_low = inner_name.lower()
         budget = [MAX_ARCHIVE_TOTAL_BYTES]
-        try:
+
+        def _compressed_records() -> Iterator[MailRecord]:
             with open_fn(lp, "rb") as zfp:
                 head = zfp.read(4096)
                 fmt = _sniff_stream_format(head)
@@ -2955,10 +2974,8 @@ def iter_file_records(
                 _budget=budget,
                 _depth=1,
             )
-        except ArchiveSizeLimitError:
-            raise
-        except Exception:
-            pass
+
+        yield from _guard_archive(_compressed_records(), "compressed", fname, default_folder)
         return
 
     try:
@@ -2982,13 +2999,18 @@ def iter_file_records(
             pass
 
     if fmt == "zip":
-        yield from iter_zip_or_olm_records(
-            lp,
-            folder_parts or [],
-            include_deleted=include_deleted,
-            parse_gmail=parse_gmail,
-            _budget=[MAX_ARCHIVE_TOTAL_BYTES],
-            _depth=1,
+        yield from _guard_archive(
+            iter_zip_or_olm_records(
+                lp,
+                folder_parts or [],
+                include_deleted=include_deleted,
+                parse_gmail=parse_gmail,
+                _budget=[MAX_ARCHIVE_TOTAL_BYTES],
+                _depth=1,
+            ),
+            "zip",
+            fname,
+            default_folder,
         )
         return
 
@@ -3072,6 +3094,43 @@ def iter_file_records(
             )
         except OSError:
             pass
+
+
+def _guard_archive(
+    records: Iterator[MailRecord],
+    kind: str,
+    name: str,
+    folder_parts: Optional[List[str]],
+    seen: Optional[List[int]] = None,
+) -> Iterator[MailRecord]:
+    """
+    Pass records through from an archive reader. If the reader fails part-way, yield
+    one error record saying how many messages were read first, instead of letting the
+    rest of the archive disappear. `seen[0]` (optional) receives the count.
+    """
+    counter = seen if seen is not None else [0]
+    try:
+        for rec in records:
+            if rec.error is None:
+                counter[0] += 1
+            yield rec
+    except ArchiveSizeLimitError:
+        raise
+    except Exception as exc:
+        yield _archive_error_record(kind, name, folder_parts, counter[0], exc)
+
+
+def _archive_error_record(
+    kind: str, name: str, folder_parts: Optional[List[str]], read: int, exc: BaseException
+) -> MailRecord:
+    return MailRecord(
+        raw_bytes=b"",
+        folder_parts=list(folder_parts or []),
+        source_name=name,
+        error=_describe_read_error(
+            f"Damaged or unreadable {kind} archive; {read} message(s) read before the error", exc
+        ),
+    )
 
 
 def _describe_read_error(what: str, exc: BaseException) -> str:
