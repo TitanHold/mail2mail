@@ -3,7 +3,7 @@ import type { Dirent } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
-import type { Express, Request, Response } from 'express';
+import type { Express, NextFunction, Request, Response } from 'express';
 import {
   createBearerAuth,
   type BearerAuthOptions,
@@ -550,6 +550,12 @@ export interface CreateAppOptions {
    * refused, which blocks DNS-rebinding reads of the unauthenticated endpoints.
    */
   allowedHosts?: string[];
+  /**
+   * Require the API token on the log and batch-queue endpoints, which return audit data
+   * (subjects, senders, recipients). Defaults to MAIL2MAIL_REQUIRE_AUTH_FOR_LOGS=1; off
+   * otherwise, where those endpoints rely on loopback-only access and the Host check.
+   */
+  requireAuthForLogs?: boolean;
 }
 
 export function createApp(options: CreateAppOptions = {}): Express {
@@ -580,6 +586,16 @@ export function createApp(options: CreateAppOptions = {}): Express {
       .filter(Boolean)
   );
 
+  const requireAuthForLogs =
+    options.requireAuthForLogs ?? (process.env.MAIL2MAIL_REQUIRE_AUTH_FOR_LOGS ?? '').trim() === '1';
+  const logsAuth = (req: Request, res: Response, next: NextFunction): void => {
+    if (!requireAuthForLogs) {
+      next();
+      return;
+    }
+    auth.requireBearerAuth(req, res, next);
+  };
+
   const app = express();
   app.disable('x-powered-by');
   app.use((req: Request, res: Response, next) => {
@@ -606,12 +622,12 @@ export function createApp(options: CreateAppOptions = {}): Express {
   });
 
   // --- Local Read-Only Telemetry & Batch Queue Discovery ---
-  app.get('/api/jmap-logs', async (_req: Request, res: Response) => {
+  app.get('/api/jmap-logs', logsAuth, async (_req: Request, res: Response) => {
     const files = await discoverJmapLogFiles(workspaceRoot, maxLogBytes);
     res.json({ files });
   });
 
-  app.get('/api/jmap-logs/content', async (req: Request, res: Response) => {
+  app.get('/api/jmap-logs/content', logsAuth, async (req: Request, res: Response) => {
     const requested = typeof req.query.file === 'string' ? req.query.file.trim() : '';
     if (!requested || requested.includes('\0')) {
       res.status(400).json({ error: 'Missing or invalid file query parameter.' });
@@ -736,12 +752,12 @@ export function createApp(options: CreateAppOptions = {}): Express {
   });
 
   // --- Local Read-Only Batch Queue Endpoints ---
-  app.get('/api/batch-queues', async (_req: Request, res: Response) => {
+  app.get('/api/batch-queues', logsAuth, async (_req: Request, res: Response) => {
     const files = await discoverBatchQueueFiles(workspaceRoot, maxLogBytes);
     res.json({ files });
   });
 
-  app.get('/api/batch-queues/content', async (req: Request, res: Response) => {
+  app.get('/api/batch-queues/content', logsAuth, async (req: Request, res: Response) => {
     const requested = typeof req.query.file === 'string' ? req.query.file.trim() : '';
     if (!requested || requested.includes('\0')) {
       res.status(400).json({ error: 'Missing or invalid file query parameter.' });
