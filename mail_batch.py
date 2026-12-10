@@ -1304,6 +1304,10 @@ def _execute_batch_plan(
                 "finished_at_utc": res.get("finished_at_utc"),
                 "source": res.get("source"),
                 "target": res["target"],
+                # R3e: a partial job is complete (--resume does not re-run it, since a
+                # re-run repeats the same failures and is not idempotent yet, R3c), but
+                # the flag is kept so a resumed run still reports it.
+                "partial": bool(res.get("partial")),
             }
         _save_ckpt_locked()
 
@@ -1357,6 +1361,7 @@ def _execute_batch_plan(
                 "validation": None,
             }
         elif resume and _checkpoint_entry_matches(completed_from_ckpt.get(jid), j):
+            was_partial = bool(completed_from_ckpt[jid].get("partial"))
             results_by_id[jid] = {
                 "id": jid,
                 "name": j["name"],
@@ -1365,7 +1370,8 @@ def _execute_batch_plan(
                 "target_format": j["target_format"],
                 "status": "skipped_completed",
                 "reason": "resumed_from_checkpoint",
-                "exit_code": 0,
+                "partial": was_partial,
+                "exit_code": EXIT_PARTIAL if was_partial else 0,
                 "dry_run": dry_run,
                 "duration_sec": 0.0,
                 "error": None,
@@ -1618,6 +1624,12 @@ def _execute_batch_plan(
     failed = sum(1 for r in ordered_results if r["status"] == "failed")
     skipped = sum(1 for r in ordered_results if r["status"] in ("skipped", "skipped_completed"))
     aborted = sum(1 for r in ordered_results if r["status"] in ("aborted", "interrupted"))
+    # Partial jobs (EXIT_PARTIAL from the converter, F5) are also counted in
+    # succeeded or skipped; this count keeps their signal visible (R3e).
+    partial_cnt = sum(
+        1 for r in ordered_results
+        if r.get("partial") and r["status"] in ("succeeded", "skipped_completed")
+    )
 
     if interrupted:
         overall_status = "interrupted"
@@ -1653,6 +1665,7 @@ def _execute_batch_plan(
             "failed": failed,
             "skipped": skipped,
             "aborted": aborted,
+            "partial": partial_cnt,
         },
         "jobs": ordered_results,
     }
@@ -1684,12 +1697,14 @@ def format_batch_report(report: Dict[str, Any]) -> str:
         )
     lines.extend([
         "-" * 74,
-        f"Summary:      Total={s['total_jobs']} | Succeeded={s['succeeded']} | Failed={s['failed']} | Skipped={s['skipped']} | Aborted={s['aborted']}",
+        f"Summary:      Total={s['total_jobs']} | Succeeded={s['succeeded']} | Failed={s['failed']} | Skipped={s['skipped']} | Aborted={s['aborted']} | Partial={s.get('partial', 0)}",
         "-" * 74,
         "Jobs:",
     ])
     for j in report["jobs"]:
         badge = j["status"].upper()
+        if j.get("partial") and j["status"] == "succeeded":
+            badge = "SUCCEEDED-PARTIAL"
         val_txt = ""
         if j.get("validation"):
             v = j["validation"]
@@ -2135,6 +2150,14 @@ def build_arg_parser(prog: Optional[str] = None) -> argparse.ArgumentParser:
         help="Path to write full JSON batch execution report",
     )
     ap.add_argument(
+        "--allow-partial",
+        action="store_true",
+        help=(
+            f"Exit 0 instead of {EXIT_PARTIAL} when every job succeeded but some were partial "
+            "(their converter reported FAILED or DEGRADED messages)"
+        ),
+    )
+    ap.add_argument(
         "--export-csv",
         dest="export_csv",
         default=None,
@@ -2275,6 +2298,14 @@ def main(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> None:
         sys.exit(130)
     if report["status"] != "success":
         sys.exit(1)
+    partial_jobs = report["summary"].get("partial", 0)
+    if partial_jobs and not args.allow_partial:
+        print(
+            f"{partial_jobs} job(s) finished with failed or degraded messages; exiting with code "
+            f"{EXIT_PARTIAL}. Pass --allow-partial to exit 0.",
+            file=sys.stderr,
+        )
+        sys.exit(EXIT_PARTIAL)
 
 
 if __name__ == "__main__":

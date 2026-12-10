@@ -32,7 +32,7 @@ checkpoint. With `--resume`, jobs whose entry says `succeeded` are reported as
 | 7 | Two batch processes on the same checkpoint lose each other's entries; nothing prevents concurrent runs | Medium | Fixed in R3a |
 | 8 | Two jobs in one manifest may share a target and run at the same time | Medium | R3b |
 | 9 | SIGTERM to the batch does not reach running child jobs; the drain waits up to `timeout_sec` | Medium | R3d (not run) |
-| 10 | Partial jobs (exit 3) count as plain successes in the summary, exit code and resume | Low | R3e |
+| 10 | Partial jobs (exit 3) count as plain successes in the summary, exit code and resume | Low | Fixed in R3e |
 
 ## 1. Stale `succeeded` after a failed or crashed re-run (High, fixed)
 
@@ -158,6 +158,13 @@ Exit code 3 from a converter (some messages FAILED or DEGRADED, F5) makes the jo
 `mail2mail batch` exits 0 (lines 1881-1882), and `--resume` never retries the job. This
 matches the comment at lines 789-790 and `tests/test_exit_codes.py`, so it is a design choice,
 but it means a batch run hides the F5 signal unless the report is read job by job.
+
+Fixed in R3e: the summary has a `partial` count and the text report shows
+`Partial=N` and a `SUCCEEDED-PARTIAL` badge. `mail2mail batch` exits 3 when no job failed
+but at least one was partial, unless `--allow-partial` is passed; failure (1) and
+interruption (130) take precedence. The checkpoint records `partial`, and `--resume` still
+skips a partial job (a re-run would repeat the same failures and is not idempotent until
+R3c) but reports it with `partial: true` and exit code 3, so a resumed run keeps the signal.
 
 ## Not reviewed
 
