@@ -96,7 +96,7 @@ def get_system_info(
             else (
                 "PST creation in mail2mail requires Microsoft Outlook on Windows. "
                 "For native cross-platform MS-PST binary generation on Linux/macOS without Outlook, "
-                "use the companion pure-Rust tool 'mail2rust' (https://github.com/adpaolucci/mail2rust)."
+                "use the companion pure-Rust tool 'mail2rust' (https://github.com/TitanHold/mail2rust)."
             )
         ),
         "supported_formats": [

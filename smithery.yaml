@@ -3,7 +3,7 @@
 name: mail2mail-mcp
 version: "2.3.0"
 description: "Universal multi-format email migration, format sniffing, forensic auditing, and splitting suite in Python"
-repository: "https://github.com/adpaolucci/mail2mail"
+repository: "https://github.com/TitanHold/mail2mail"
 license: "MIT"
 
 entrypoint:

@@ -32,5 +32,5 @@
 ---
 
 ### 📦 Toolchains
-* [mail2rust Repository](https://github.com/adpaolucci/mail2rust)
-* [mail2mail Repository](https://github.com/adpaolucci/mail2mail)
+* [mail2rust Repository](https://github.com/TitanHold/mail2rust)
+* [mail2mail Repository](https://github.com/TitanHold/mail2mail)

@@ -85,4 +85,4 @@ mail2mail mcp --tools
 
 ## 6. Platform Note: PST Generation
 * In `mail2mail`, PST generation requires Windows Microsoft Outlook (`pywin32` COM).
-* For headless Linux/macOS servers or environments without Microsoft Outlook, use our companion pure-Rust tool [**`mail2rust`**](https://github.com/adpaolucci/mail2rust), which parses and builds 64-bit Unicode MS-PST binary containers natively across all operating systems.
+* For headless Linux/macOS servers or environments without Microsoft Outlook, use our companion pure-Rust tool [**`mail2rust`**](https://github.com/TitanHold/mail2rust), which parses and builds 64-bit Unicode MS-PST binary containers natively across all operating systems.

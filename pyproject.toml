@@ -57,9 +57,9 @@ classifiers = [
 
 [project.urls]
 Homepage = "https://guap.ca/mail2mail/"
-Documentation = "https://github.com/adpaolucci/mail2mail/wiki"
-Repository = "https://github.com/adpaolucci/mail2mail"
-Issues = "https://github.com/adpaolucci/mail2mail/issues"
+Documentation = "https://github.com/TitanHold/mail2mail/wiki"
+Repository = "https://github.com/TitanHold/mail2mail"
+Issues = "https://github.com/TitanHold/mail2mail/issues"
 
 [project.scripts]
 mail2mail = "mail2mail:main"

@@ -153,7 +153,7 @@ def run_convert(
                 "message": (
                     "PST conversion in mail2mail requires Microsoft Outlook on Windows via pywin32 COM. "
                     "On non-Windows platforms (Linux/macOS) or systems without Outlook, please export to 'eml' or 'mbox', "
-                    "or use the companion pure-Rust tool 'mail2rust' (https://github.com/adpaolucci/mail2rust) "
+                    "or use the companion pure-Rust tool 'mail2rust' (https://github.com/TitanHold/mail2rust) "
                     "which generates 64-bit Unicode MS-PST binary containers natively with zero Outlook dependency."
                 ),
                 "source": norm_src,
@@ -293,7 +293,7 @@ def run_split(
                 "message": (
                     "PST conversion in mail2mail requires Microsoft Outlook on Windows via pywin32 COM. "
                     "On non-Windows platforms (Linux/macOS) or systems without Outlook, please export to 'eml' or 'mbox', "
-                    "or use the companion pure-Rust tool 'mail2rust' (https://github.com/adpaolucci/mail2rust) "
+                    "or use the companion pure-Rust tool 'mail2rust' (https://github.com/TitanHold/mail2rust) "
                     "which generates 64-bit Unicode MS-PST binary containers natively with zero Outlook dependency."
                 ),
                 "source": norm_src,

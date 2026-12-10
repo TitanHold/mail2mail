@@ -2,7 +2,7 @@
   "name": "mail2mail",
   "version": "2.3.0",
   "description": "Universal Python 3.9+ email and mailbox migration toolkit (MBOX, Maildir, EML, EMLX, MSG, OLM, PST, MH, MMDF, Babyl, JMAP RFC 8620/8621, native OS file pickers, and 8-tool MCP server).",
-  "repository": "https://github.com/adpaolucci/mail2mail",
+  "repository": "https://github.com/TitanHold/mail2mail",
   "homepage": "https://guap.ca/mail2mail/",
   "license": "MIT",
   "binaries": [
