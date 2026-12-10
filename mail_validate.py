@@ -150,6 +150,26 @@ class _ValidationCollector:
             self.truncated_issues += 1
 
 
+def _set_maildir_info_separator(box: "mailbox.Maildir", folder_path: str) -> None:
+    """Point the stdlib Maildir reader at the info separator actually used on disk.
+
+    ``mailbox.Maildir`` assumes ``:`` before ``2,<flags>``. Windows cannot store ``:``
+    in filenames (NTFS treats it as an alternate data stream), so Windows Maildir
+    writers use ``;`` or ``!`` instead. Without this, flags such as ``T`` (trashed)
+    are invisible to the independent reader on Windows-created Maildirs.
+    """
+    for sub in ("cur", "new"):
+        try:
+            names = os.listdir(os.path.join(folder_path, sub))
+        except OSError:
+            continue
+        for name in names:
+            for sep in (":", ";", "!"):
+                if sep + "2," in name:
+                    box.colon = sep
+                    return
+
+
 def _detect_format(path: str) -> str:
     """Detect normalized format token for a file or directory."""
     lp = win_long_path(path)
@@ -1327,8 +1347,14 @@ def _iter_independent_messages(path: str, include_deleted: bool = True) -> Optio
         if os.path.isdir(path):
             if all(os.path.isdir(os.path.join(path, d)) for d in ("cur", "new", "tmp")):
                 box = mailbox.Maildir(path, factory=None, create=False)
+                _set_maildir_info_separator(box, path)
                 messages: List[bytes] = []
-                for b in [box] + [box.get_folder(sub) for sub in box.list_folders()]:
+                folders = [box]
+                for sub in box.list_folders():
+                    folder = box.get_folder(sub)
+                    _set_maildir_info_separator(folder, os.path.join(path, "." + sub))
+                    folders.append(folder)
+                for b in folders:
                     for key in b.keys():
                         if not include_deleted and "T" in b.get_message(key).get_flags():
                             continue  # Maildir "trashed" flag

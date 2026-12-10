@@ -87,8 +87,11 @@ class TestIndependentReconciliation(unittest.TestCase):
         md = os.path.join(self.tmp, "md")
         for d in ("cur", "new", "tmp"):
             os.makedirs(os.path.join(md, d))
-        _write(os.path.join(md, "cur", "1.host:2,S"), _with_attachment("<keep@x>"))
-        _write(os.path.join(md, "cur", "2.host:2,ST"), _with_attachment("<trashed@x>"))
+        # ":" is not a legal filename character on Windows (NTFS treats it as an
+        # alternate data stream), so Windows Maildirs use ";" as the info separator.
+        sep = ";" if os.name == "nt" else ":"
+        _write(os.path.join(md, "cur", f"1.host{sep}2,S"), _with_attachment("<keep@x>"))
+        _write(os.path.join(md, "cur", f"2.host{sep}2,ST"), _with_attachment("<trashed@x>"))
         out = os.path.join(self.tmp, "out_md")
         _convert("eml", md, out)
         report = validate_mailbox(path=out, source_path=md)
