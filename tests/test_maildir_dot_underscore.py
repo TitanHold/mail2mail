@@ -18,6 +18,9 @@ import zipfile
 import tests  # noqa: F401
 from mail_formats import iter_mail_records
 
+# NTFS treats ":" as an alternate data stream marker, so Windows Maildirs use ";".
+SEP = ";" if os.name == "nt" else ":"
+
 
 def _msg(n: int) -> bytes:
     return f"From: a@example.com\r\nSubject: m{n}\r\nMessage-ID: <m{n}@x>\r\n\r\nbody {n}\r\n".encode()
@@ -36,11 +39,11 @@ class TestDotUnderscoreFolders(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.tmp = self._tmp.name
         self.md = os.path.join(self.tmp, "box")
-        _maildir(self.md, [("1.h:2,S", _msg(1))])
-        _maildir(os.path.join(self.md, "._sent_mail"), [("2.h:2,S", _msg(2)), ("3.h:2,S", _msg(3))])
-        _maildir(os.path.join(self.md, ".deleted_items"), [("4.h:2,S", _msg(4))])
+        _maildir(self.md, [(f"1.h{SEP}2,S", _msg(1))])
+        _maildir(os.path.join(self.md, "._sent_mail"), [(f"2.h{SEP}2,S", _msg(2)), (f"3.h{SEP}2,S", _msg(3))])
+        _maildir(os.path.join(self.md, ".deleted_items"), [(f"4.h{SEP}2,S", _msg(4))])
         # AppleDouble metadata file next to real mail: must still be ignored.
-        with open(os.path.join(self.md, "cur", "._1.h:2,S"), "wb") as f:
+        with open(os.path.join(self.md, "cur", f"._1.h{SEP}2,S"), "wb") as f:
             f.write(b"\x00\x05\x16\x07AppleDouble junk")
 
     def tearDown(self):
