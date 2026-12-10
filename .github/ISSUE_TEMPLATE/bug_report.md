@@ -3,7 +3,7 @@ name: Bug Report
 about: Report a bug or edge case in mail2mail, mail2eml, mail2mbox, or mail2pst
 title: "[BUG] "
 labels: bug
-assignees: ''
+assignees: adpaolucci
 ---
 
 ## Environment

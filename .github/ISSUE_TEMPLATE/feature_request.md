@@ -3,7 +3,7 @@ name: Feature or Format Request
 about: Suggest a new email/mailbox format or CLI capability for mail2mail
 title: "[FEATURE] "
 labels: enhancement
-assignees: ''
+assignees: adpaolucci
 ---
 
 ## Summary of Requested Feature / Format
