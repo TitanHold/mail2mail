@@ -2715,7 +2715,9 @@ def iter_zip_or_olm_records(
             parts = [p for p in norm.split("/") if p]
             if not parts:
                 continue
-            if any(p == "__MACOSX" or p.startswith("._") or p.lower() == "tmp" for p in parts):
+            # "._name" entries are macOS AppleDouble *files*; a directory such as Maildir++
+            # "._sent_mail" (folder "_sent_mail") holds real mail and must not be skipped.
+            if any(p == "__MACOSX" or p.lower() == "tmp" for p in parts) or parts[-1].startswith("._"):
                 continue
             fname = parts[-1]
             if fname.lower() in THUNDERBIRD_SKIP_FILES or fname.lower().endswith(THUNDERBIRD_SKIP_SUFFIXES):
@@ -2869,7 +2871,9 @@ def iter_tar_records(
                 parts = [p for p in norm.split("/") if p and p not in (".", "..")]
                 if not parts:
                     continue
-                if any(p == "__MACOSX" or p.startswith("._") or p.lower() == "tmp" for p in parts):
+                # "._name" entries are macOS AppleDouble *files*; a directory such as Maildir++
+                # "._sent_mail" (folder "_sent_mail") holds real mail and must not be skipped.
+                if any(p == "__MACOSX" or p.lower() == "tmp" for p in parts) or parts[-1].startswith("._"):
                     continue
                 fname = parts[-1]
                 if fname.lower() in THUNDERBIRD_SKIP_FILES or fname.lower().endswith(THUNDERBIRD_SKIP_SUFFIXES):
@@ -3266,7 +3270,9 @@ def _iter_mail_records_all(
     for root, dirs, files in os.walk(win_long_path(abs_src)):
         dirs[:] = sorted([
             d for d in dirs
-            if d.lower() != "tmp" and d != "__MACOSX" and not d.startswith("._")
+            # Directories starting with "._" are kept: AppleDouble entries are files (skipped
+            # below with other dot-files), while Maildir++ folders like "._sent_mail" are mail.
+            if d.lower() != "tmp" and d != "__MACOSX"
         ])
         files_sorted = sorted(files)
 

@@ -20,6 +20,7 @@ import concurrent.futures
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -54,6 +55,9 @@ MANIFEST_SCHEMA_VERSION = "1.0"
 SUPPORTED_TARGET_FORMATS = ("eml", "mbox", "pst")
 SUPPORTED_ON_ERROR = ("continue", "stop")
 DEFAULT_JOB_TIMEOUT_SEC = 3600
+# After an interruption, running jobs get this long to stop on their own before
+# they are killed, so the drain never waits up to timeout_sec per job (R3d).
+INTERRUPT_GRACE_SEC = 30.0
 MAX_CAPTURED_OUTPUT_CHARS = 64 * 1024
 
 ALLOWED_DEDUP_VALUES = ("auto", "message-id", "sha256", "none")
@@ -440,6 +444,8 @@ def normalize_and_validate_manifest(
     cycle = _detect_dependency_cycle(dep_map)
     if cycle:
         errors.append(f"Circular dependency detected in batch jobs: {' -> '.join(cycle)}")
+    else:
+        errors.extend(_unordered_shared_target_errors(normalized_jobs, dep_map))
 
     # Optional pre-flight source existence check (skip jobs whose source is produced by a dependency)
     if check_sources_exist:
@@ -544,6 +550,55 @@ def _validate_job_options(
                 opts[path_key] = _validate_safe_path(opts[path_key], f"{job_id}.{path_key}", base_dir)
             except ValueError as exc:
                 errors.append(str(exc))
+
+
+def _target_key(path: str) -> str:
+    """Comparison key for a target path, so different spellings of one path match."""
+    return os.path.normcase(os.path.normpath(os.path.abspath(path)))
+
+
+def _unordered_shared_target_errors(
+    jobs: List[Dict[str, Any]], dep_map: Dict[str, List[str]]
+) -> List[str]:
+    """
+    Jobs that write the same target must be ordered by depends_on (directly or
+    through other jobs); otherwise, with concurrency > 1, they can write it at the
+    same time (R3b, docs/reviews/R3-batch.md finding 8). Disabled jobs never run
+    and are ignored. Assumes dep_map has no cycles.
+    """
+    ancestors_cache: Dict[str, Set[str]] = {}
+
+    def ancestors(jid: str) -> Set[str]:
+        if jid in ancestors_cache:
+            return ancestors_cache[jid]
+        found: Set[str] = set()
+        pending = list(dep_map.get(jid, []))
+        while pending:
+            dep = pending.pop()
+            if dep in found or dep not in dep_map:
+                continue
+            found.add(dep)
+            pending.extend(dep_map[dep])
+        ancestors_cache[jid] = found
+        return found
+
+    by_target: Dict[str, List[Dict[str, Any]]] = {}
+    for j in jobs:
+        if j["enabled"]:
+            by_target.setdefault(_target_key(j["target"]), []).append(j)
+
+    errors: List[str] = []
+    for group in by_target.values():
+        for i, first in enumerate(group):
+            for second in group[i + 1:]:
+                a, b = first["id"], second["id"]
+                if a in ancestors(b) or b in ancestors(a):
+                    continue
+                errors.append(
+                    f"Jobs '{a}' and '{b}' both write {first['target']} but neither depends on "
+                    f"the other; add depends_on so they run one after the other."
+                )
+    return errors
 
 
 def _detect_dependency_cycle(dep_map: Dict[str, List[str]]) -> Optional[List[str]]:
@@ -677,6 +732,110 @@ class BatchLockedError(RuntimeError):
     """Raised when another batch run already holds the lock for the same checkpoint."""
 
 
+
+def _child_popen_kwargs() -> Dict[str, Any]:
+    """Start each job in its own process group.
+
+    The batch then decides alone when a job is told to stop: a terminal Ctrl+C no
+    longer reaches the job directly, so the job never sees it twice (once from the
+    terminal, once forwarded) and force-exits mid-write.
+    """
+    if os.name == "nt":
+        return {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
+    return {"start_new_session": True}
+
+
+def _signal_job(proc: subprocess.Popen, force: bool) -> None:
+    """Ask a job (and anything it started) to stop, or kill it when ``force``."""
+    if proc.poll() is not None:
+        return
+    try:
+        if os.name == "nt":
+            if force:
+                proc.kill()
+            else:
+                # Reaches the job's ShutdownController as SIGBREAK.
+                proc.send_signal(signal.CTRL_BREAK_EVENT)
+        else:
+            sig = signal.SIGKILL if force else signal.SIGTERM
+            try:
+                os.killpg(proc.pid, sig)
+            except (ProcessLookupError, PermissionError):
+                proc.send_signal(sig)
+    except (OSError, ValueError):
+        pass
+
+
+class _JobProcessRegistry:
+    """Running job processes of one batch, so an interruption can reach them (R3d).
+
+    ``interrupt`` sends every running job a graceful stop and starts a timer; jobs
+    still running when it expires are killed. A job that starts after the
+    interruption (for example one that was waiting for the PST lock) is stopped as
+    soon as it is registered. ``kill_all`` is the second-signal path.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._procs: Set[subprocess.Popen] = set()
+        self._interrupted = False
+        self._grace_expired = False
+        self._grace_sec: Optional[float] = None
+        self._timer: Optional[threading.Timer] = None
+
+    @property
+    def interrupted(self) -> bool:
+        return self._interrupted
+
+    @property
+    def grace_expired(self) -> bool:
+        return self._grace_expired
+
+    @property
+    def grace_sec(self) -> Optional[float]:
+        return self._grace_sec
+
+    def add(self, proc: subprocess.Popen) -> None:
+        with self._lock:
+            self._procs.add(proc)
+            interrupted = self._interrupted
+            expired = self._grace_expired
+        if interrupted:
+            _signal_job(proc, force=expired)
+
+    def remove(self, proc: subprocess.Popen) -> None:
+        with self._lock:
+            self._procs.discard(proc)
+
+    def interrupt(self, grace_sec: float) -> None:
+        with self._lock:
+            if self._interrupted:
+                return
+            self._interrupted = True
+            self._grace_sec = grace_sec
+            procs = list(self._procs)
+        for proc in procs:
+            _signal_job(proc, force=False)
+        timer = threading.Timer(max(0.0, grace_sec), self._on_grace_expired)
+        timer.daemon = True
+        self._timer = timer
+        timer.start()
+
+    def _on_grace_expired(self) -> None:
+        self._grace_expired = True
+        self.kill_all()
+
+    def kill_all(self) -> None:
+        with self._lock:
+            procs = list(self._procs)
+        for proc in procs:
+            _signal_job(proc, force=True)
+
+    def cancel_timer(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+
+
 class BatchRunLock:
     """Exclusive, non-blocking OS file lock on ``<checkpoint>.lock``.
 
@@ -790,6 +949,7 @@ def _execute_single_job(
     global_dry_run: bool,
     pst_lock: threading.Lock,
     env_overrides: Optional[Dict[str, str]] = None,
+    process_registry: Optional[_JobProcessRegistry] = None,
 ) -> Dict[str, Any]:
     started_at = _utc_now_iso()
     t0 = time.monotonic()
@@ -835,14 +995,36 @@ def _execute_single_job(
         if env_overrides:
             run_env = os.environ.copy()
             run_env.update(env_overrides)
-        return subprocess.run(
+        # Popen rather than subprocess.run so the batch can forward an
+        # interruption to the job and kill it after a grace period (R3d).
+        # stdin is closed: the batch, not its jobs, owns the keyboard.
+        proc = subprocess.Popen(
             cmd,
-            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
             errors="replace",
-            timeout=timeout_sec,
             env=run_env,
+            **_child_popen_kwargs(),
         )
+        if process_registry is not None:
+            process_registry.add(proc)
+        try:
+            try:
+                out, err = proc.communicate(timeout=timeout_sec)
+            except subprocess.TimeoutExpired:
+                _signal_job(proc, force=True)
+                proc.communicate()
+                raise
+            except BaseException:
+                _signal_job(proc, force=True)
+                proc.wait()
+                raise
+        finally:
+            if process_registry is not None:
+                process_registry.remove(proc)
+        return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
 
     try:
         if job["target_format"] == "pst":
@@ -885,6 +1067,35 @@ def _execute_single_job(
 
     stdout = _bound_text(proc.stdout)
     stderr = _bound_text(proc.stderr)
+    if (
+        process_registry is not None
+        and process_registry.interrupted
+        and proc.returncode not in (0, EXIT_PARTIAL)
+    ):
+        # Stopped by a batch interruption: not a failure of the job itself, and
+        # never checkpointed, so --resume runs it again.
+        if process_registry.grace_expired:
+            reason = f"Killed after the {process_registry.grace_sec:g}s interruption grace period"
+        else:
+            reason = f"Stopped by batch interruption (exit code {proc.returncode})"
+        return {
+            "id": job["id"],
+            "name": job["name"],
+            "source": job["source"],
+            "target": job["target"],
+            "target_format": job["target_format"],
+            "status": "interrupted",
+            "reason": "batch_interrupted",
+            "exit_code": 130,
+            "dry_run": is_dry_run,
+            "started_at_utc": started_at,
+            "finished_at_utc": _utc_now_iso(),
+            "duration_sec": round(time.monotonic() - t0, 3),
+            "error": reason,
+            "validation": None,
+            "stdout": stdout,
+            "stderr": stderr,
+        }
     # EXIT_PARTIAL (3): the conversion finished but some messages failed or were
     # degraded. The job still counts as succeeded; `partial` records it.
     partial = proc.returncode == EXIT_PARTIAL
@@ -1093,6 +1304,10 @@ def _execute_batch_plan(
                 "finished_at_utc": res.get("finished_at_utc"),
                 "source": res.get("source"),
                 "target": res["target"],
+                # R3e: a partial job is complete (--resume does not re-run it, since a
+                # re-run repeats the same failures and is not idempotent yet, R3c), but
+                # the flag is kept so a resumed run still reports it.
+                "partial": bool(res.get("partial")),
             }
         _save_ckpt_locked()
 
@@ -1146,6 +1361,7 @@ def _execute_batch_plan(
                 "validation": None,
             }
         elif resume and _checkpoint_entry_matches(completed_from_ckpt.get(jid), j):
+            was_partial = bool(completed_from_ckpt[jid].get("partial"))
             results_by_id[jid] = {
                 "id": jid,
                 "name": j["name"],
@@ -1154,7 +1370,8 @@ def _execute_batch_plan(
                 "target_format": j["target_format"],
                 "status": "skipped_completed",
                 "reason": "resumed_from_checkpoint",
-                "exit_code": 0,
+                "partial": was_partial,
+                "exit_code": EXIT_PARTIAL if was_partial else 0,
                 "dry_run": dry_run,
                 "duration_sec": 0.0,
                 "error": None,
@@ -1172,6 +1389,11 @@ def _execute_batch_plan(
         return res is not None and res["status"] not in ("succeeded", "skipped_completed")
 
     shutdown = ShutdownController(tool_name="mail2mail batch", enabled=install_signal_handlers)
+    # Forward an interruption to running jobs and bound the drain (R3d). The grace
+    # period is read when the signal arrives, so tests can shorten it.
+    job_procs = _JobProcessRegistry()
+    shutdown.register_callback(lambda: job_procs.interrupt(INTERRUPT_GRACE_SEC))
+    shutdown.register_force_callback(job_procs.kill_all)
     history_store = ThroughputHistoryStore.default(
         override_path=eta_history_path,
         enabled=use_eta_history,
@@ -1266,6 +1488,7 @@ def _execute_batch_plan(
                                     dry_run,
                                     pst_lock,
                                     child_env_overrides,
+                                    process_registry=job_procs,
                                 )
                                 in_flight[fut] = jid
                             else:
@@ -1322,6 +1545,11 @@ def _execute_batch_plan(
                             detail=f"ok: {ok_cnt} fail: {fail_cnt} last: {jid}",
                             eta_override=eta_snap.to_eta_prediction(),
                         )
+
+                # The signal may have stopped the last running job, ending the loop
+                # before its top-of-loop check saw the interruption.
+                if shutdown.is_interrupted:
+                    interrupted = True
 
                 # Wait for any already-running jobs to finish cleanly if interrupted
                 for fut, jid in list(in_flight.items()):
@@ -1383,6 +1611,7 @@ def _execute_batch_plan(
                         "validation": None,
                     }
     finally:
+        job_procs.cancel_timer()
         progress.finish(
             status="Paused" if interrupted else ("Failed" if fail_cnt > 0 else "Done"),
             detail=f"ok: {ok_cnt} fail: {fail_cnt}",
@@ -1395,6 +1624,12 @@ def _execute_batch_plan(
     failed = sum(1 for r in ordered_results if r["status"] == "failed")
     skipped = sum(1 for r in ordered_results if r["status"] in ("skipped", "skipped_completed"))
     aborted = sum(1 for r in ordered_results if r["status"] in ("aborted", "interrupted"))
+    # Partial jobs (EXIT_PARTIAL from the converter, F5) are also counted in
+    # succeeded or skipped; this count keeps their signal visible (R3e).
+    partial_cnt = sum(
+        1 for r in ordered_results
+        if r.get("partial") and r["status"] in ("succeeded", "skipped_completed")
+    )
 
     if interrupted:
         overall_status = "interrupted"
@@ -1430,6 +1665,7 @@ def _execute_batch_plan(
             "failed": failed,
             "skipped": skipped,
             "aborted": aborted,
+            "partial": partial_cnt,
         },
         "jobs": ordered_results,
     }
@@ -1461,12 +1697,14 @@ def format_batch_report(report: Dict[str, Any]) -> str:
         )
     lines.extend([
         "-" * 74,
-        f"Summary:      Total={s['total_jobs']} | Succeeded={s['succeeded']} | Failed={s['failed']} | Skipped={s['skipped']} | Aborted={s['aborted']}",
+        f"Summary:      Total={s['total_jobs']} | Succeeded={s['succeeded']} | Failed={s['failed']} | Skipped={s['skipped']} | Aborted={s['aborted']} | Partial={s.get('partial', 0)}",
         "-" * 74,
         "Jobs:",
     ])
     for j in report["jobs"]:
         badge = j["status"].upper()
+        if j.get("partial") and j["status"] == "succeeded":
+            badge = "SUCCEEDED-PARTIAL"
         val_txt = ""
         if j.get("validation"):
             v = j["validation"]
@@ -1912,6 +2150,14 @@ def build_arg_parser(prog: Optional[str] = None) -> argparse.ArgumentParser:
         help="Path to write full JSON batch execution report",
     )
     ap.add_argument(
+        "--allow-partial",
+        action="store_true",
+        help=(
+            f"Exit 0 instead of {EXIT_PARTIAL} when every job succeeded but some were partial "
+            "(their converter reported FAILED or DEGRADED messages)"
+        ),
+    )
+    ap.add_argument(
         "--export-csv",
         dest="export_csv",
         default=None,
@@ -2052,6 +2298,14 @@ def main(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> None:
         sys.exit(130)
     if report["status"] != "success":
         sys.exit(1)
+    partial_jobs = report["summary"].get("partial", 0)
+    if partial_jobs and not args.allow_partial:
+        print(
+            f"{partial_jobs} job(s) finished with failed or degraded messages; exiting with code "
+            f"{EXIT_PARTIAL}. Pass --allow-partial to exit 0.",
+            file=sys.stderr,
+        )
+        sys.exit(EXIT_PARTIAL)
 
 
 if __name__ == "__main__":
