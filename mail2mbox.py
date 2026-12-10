@@ -30,6 +30,7 @@ import argparse
 import bz2
 import email
 import gzip
+import hashlib
 import lzma
 import os
 import re
@@ -39,7 +40,7 @@ from datetime import datetime, timezone
 from email import policy
 from email.parser import BytesHeaderParser, BytesParser
 from email.utils import getaddresses, parsedate_to_datetime
-from typing import Dict, IO, List, Optional, Set, Tuple
+from typing import Any, Dict, IO, List, Optional, Set, Tuple
 
 from mail_formats import (
     count_message_attachments,
@@ -183,6 +184,44 @@ def _split_mbox_ext(path: str) -> Tuple[str, str]:
     return os.path.splitext(path)
 
 
+def _entry_payload_digest(entry_bytes: bytes) -> str:
+    """SHA-256 of an mboxrd entry without its `From ` separator line.
+
+    The separator can carry a fallback timestamp, so it is left out; the payload is what
+    identifies a message already written by an earlier run.
+    """
+    nl = entry_bytes.find(b"\n")
+    return hashlib.sha256(entry_bytes[nl + 1:] if nl >= 0 else b"").hexdigest()
+
+
+def _read_mbox_payload_digests(path: str, into: Dict[str, List[str]]) -> None:
+    """Add the payload digest of every entry in an existing (possibly compressed) mbox file.
+
+    Any unescaped line starting with `From ` separates entries, which matches what
+    `format_mboxrd_entry` writes. A file mail2mail did not write may split differently;
+    that only makes its messages not match, so they are written (never wrongly skipped).
+    A read error part-way (for example a truncated .gz) drops the incomplete last entry.
+    """
+    lp = win_long_path(path)
+    lower = path.lower()
+    opener = gzip.open if lower.endswith(".gz") else bz2.open if lower.endswith(".bz2") \
+        else lzma.open if lower.endswith(".xz") else open
+    current: Optional[Any] = None
+    try:
+        with opener(lp, "rb") as fh:
+            for line in fh:
+                if line.startswith(b"From "):
+                    if current is not None:
+                        into.setdefault(current.hexdigest(), []).append(path)
+                    current = hashlib.sha256()
+                elif current is not None:
+                    current.update(line)
+        if current is not None:
+            into.setdefault(current.hexdigest(), []).append(path)
+    except (OSError, EOFError, lzma.LZMAError, ValueError):
+        return
+
+
 class MboxWriterPool:
     """
     Manages open `.mbox` output file handles and optional size-based rotation (`--max-mbox-gb`).
@@ -196,6 +235,35 @@ class MboxWriterPool:
         self.max_open = max(4, max_open)
         self._states: Dict[str, Dict] = {}
         self._open_order: List[str] = []
+        self._existing: Dict[str, Dict[str, List[str]]] = {}
+
+    def take_existing(self, target_path: str, entry_bytes: bytes) -> Optional[str]:
+        """In append mode, return the file that already holds this exact entry, if any.
+
+        Each existing entry matches at most once, so a message that occurs several times
+        in the source is written as many times as it has no copy yet (ROADMAP R3c).
+        Only entries present before this run count. Overwrite mode always returns None.
+        """
+        if self.overwrite:
+            return None
+        norm_key = os.path.normcase(os.path.abspath(target_path))
+        index = self._existing.get(norm_key)
+        if index is None:
+            index = {}
+            part = 1
+            while True:
+                part_path = self._part_path(target_path, part)
+                if not os.path.isfile(win_long_path(part_path)):
+                    if part > 1:
+                        break
+                else:
+                    _read_mbox_payload_digests(part_path, index)
+                part += 1
+            self._existing[norm_key] = index
+        paths = index.get(_entry_payload_digest(entry_bytes))
+        if paths:
+            return paths.pop(0)
+        return None
 
     def _part_path(self, base_path: str, part: int) -> str:
         if part <= 1:
@@ -630,6 +698,35 @@ def export_to_mbox(
 
             try:
                 entry_bytes = format_mboxrd_entry(raw_bytes, msg=msg, flags=flags, envelope_dt=msg_dt)
+                existing_dest = pool.take_existing(dest_mbox, entry_bytes)
+                if existing_dest:
+                    skipped += 1
+                    skipped_duplicate += 1
+                    if logger and logger.audit_log_path:
+                        logger.record_message(AuditRecord(
+                            timestamp=datetime.now(timezone.utc).isoformat(),
+                            status="SKIPPED_DUPLICATE",
+                            source_file=rec.source_name,
+                            source_folder=folder_display,
+                            target_location=existing_dest,
+                            message_id=safe_get_header(msg, "Message-ID", ""),
+                            subject=safe_get_header(msg, "Subject", "(no subject)"),
+                            date=safe_get_header(msg, "Date", ""),
+                            sender=safe_get_header(msg, "From", ""),
+                            recipients="; ".join(safe_get_all_headers(msg, "To")),
+                            size_bytes=len(entry_bytes),
+                            attachment_count=count_message_attachments(raw_bytes),
+                            sha256=compute_sha256(raw_bytes),
+                            notes="Identical message already present in target (earlier run)",
+                        ))
+                    if state and state.is_active:
+                        state.record_success(
+                            mid=mid,
+                            sha256=sha if sha else compute_sha256(raw_bytes),
+                            source_file=rec.source_name,
+                            folder=folder_display,
+                        )
+                    continue
                 actual_dest = pool.write_entry(dest_mbox, entry_bytes)
                 written += 1
                 total_bytes += len(entry_bytes)
