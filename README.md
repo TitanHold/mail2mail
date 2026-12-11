@@ -5,7 +5,7 @@
 [![RFC Compliant](https://img.shields.io/badge/RFC-5322%20%7C%202045--2047%20%7C%203501%20%7C%204155%20%7C%208620--8621-success.svg)](docs/rfc_compliance/README.md)
 
 > [!WARNING]
-> **Status: Active Development — Not Ready for Public Use** — `mail2mail` is currently under active development; APIs, CLI flags, and output formats are subject to change and are not yet ready for production or public use.
+> **Status: Alpha — Active Development, Not Ready for Public Use** — `mail2mail` is currently under active development; APIs, CLI flags, and output formats are subject to change and are not yet ready for production or public use. Beta builds are planned for Q1 2027.
 
 **Website:** [guap.ca/mail2mail/](https://guap.ca/mail2mail/) &bull; **Wiki:** [Mailbox Migration & Protocol Engineering Wiki](https://github.com/TitanHold/mail2mail/wiki)
 
