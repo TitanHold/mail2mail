@@ -7,7 +7,7 @@
 > [!WARNING]
 > **Status: Alpha — Active Development, Not Ready for Public Use** — `mail2mail` is currently under active development; APIs, CLI flags, and output formats are subject to change and are not yet ready for production or public use. Beta builds are planned for Q1 2027.
 
-**Website:** [guap.ca/mail2mail/](https://guap.ca/mail2mail/) &bull; **Wiki:** [Mailbox Migration & Protocol Engineering Wiki](https://github.com/TitanHold/mail2mail/wiki)
+**Repository:** [TitanHold/mail2mail](https://github.com/TitanHold/mail2mail) &bull; **Website:** [guap.ca/mail2mail/](https://guap.ca/mail2mail/) &bull; **Wiki:** [Mailbox Migration & Protocol Engineering Wiki](https://github.com/TitanHold/mail2mail/wiki)
 
 Convert between **MBOX**, **Thunderbird `ImapMail` / `Mail`** (mbox and Maildir modes), **Maildir / Maildir++**, **Apple Mail (`.emlx` / `.mbox` bundles)**, **Outlook `.msg`**, **Outlook for Mac `.olm`**, **Outlook `.pst`**, **MH / Sylpheed / Claws Mail**, **MMDF**, **Emacs Babyl**, **`.eml` trees**, **JMAP (RFC 8620/8621)**, and **compressed archives (`.gz`, `.bz2`, `.xz`, `.zip`, `.tar.gz`, `.tgz`)** into `.eml` folder hierarchies (`mail2eml`), standard `mboxrd` `.mbox` / `.mbox.gz` files (`mail2mbox`), or Microsoft Outlook **.pst** archives (`mail2pst`) with full folder hierarchy preservation, message flag mapping, size/year splitting, and resilient Outlook MAPI integration.
 
@@ -56,6 +56,8 @@ All commands share [`mail_formats.py`](mail_formats.py) and automatically detect
 - **Windows** with classic **Microsoft Outlook** desktop (M365 / 2021 / 2019 / 2016) when reading or writing `.pst` files (`mail2pst` or `.pst` input)
 
 ```bash
+git clone https://github.com/TitanHold/mail2mail.git
+cd mail2mail
 pip install -r requirements.txt
 # Or install as CLI commands (mail2mail, mail2eml, mail2mbox, mail2pst):
 pip install -e .
@@ -547,7 +549,7 @@ Detailed technical documentation mapping IETF RFCs and Microsoft Open Specificat
 ## Credits & Attribution
 
 `mail2mail` is built on a rich foundation of open-source projects, community fork contributions, and collaborative AI pair-programming:
-- **Project Maintainers**: mail2mail Maintainers ([@adpaolucci](https://github.com/adpaolucci))
+- **Project Maintainers**: TitanHold / mail2mail Maintainers ([@adpaolucci](https://github.com/adpaolucci)) — [`TitanHold/mail2mail`](https://github.com/TitanHold/mail2mail)
 - **AI Collaborators**: Argon 4 (Anthropic) & Antigravity (Google DeepMind)
 - **Original Upstream Origin**: Rick Madson ([@madsonrick](https://github.com/madsonrick/mbox-to-pst-toolkit))
 - **Community Fork Contributors**: [@gbordier](https://github.com/gbordier), [@HTCGS](https://github.com/HTCGS), [@enthusedamateur](https://github.com/enthusedamateur), [@dianlight](https://github.com/dianlight), [@icmaa](https://github.com/icmaa), [@Erzmaster](https://github.com/Erzmaster), [@ITKKDF](https://github.com/ITKKDF)

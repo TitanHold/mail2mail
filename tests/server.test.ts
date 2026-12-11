@@ -15,6 +15,8 @@ interface TestFixture {
   outsideDir: string;
   apiToken: string;
   authHeaders: Record<string, string>;
+  escapeLogRelPath: string;
+  escapeQueueRelPath: string;
   close: () => Promise<void>;
 }
 
@@ -86,17 +88,34 @@ async function createServerFixture(
   await fs.writeFile(path.join(workspaceDir, '.git', 'hidden.jsonl'), validLog, 'utf-8');
   await fs.writeFile(path.join(workspaceDir, 'src', 'ignored.jsonl'), validLog, 'utf-8');
 
-  // Outside files + symlinks escaping workspace
+  // Outside files + symlinks escaping workspace (fall back to NTFS junction on non-elevated Windows)
   await fs.writeFile(path.join(outsideDir, 'escape.jsonl'), '{"secret":true}\n', 'utf-8');
   await fs.writeFile(path.join(outsideDir, 'escape.json'), validQueue, 'utf-8');
-  await fs.symlink(
-    path.join(outsideDir, 'escape.jsonl'),
-    path.join(workspaceDir, 'samples', 'symlink_escape.jsonl')
-  );
-  await fs.symlink(
-    path.join(outsideDir, 'escape.json'),
-    path.join(workspaceDir, 'samples', 'symlink_escape.json')
-  );
+  let escapeLogRelPath = 'samples/symlink_escape.jsonl';
+  let escapeQueueRelPath = 'samples/symlink_escape.json';
+  try {
+    await fs.symlink(
+      path.join(outsideDir, 'escape.jsonl'),
+      path.join(workspaceDir, 'samples', 'symlink_escape.jsonl')
+    );
+    await fs.symlink(
+      path.join(outsideDir, 'escape.json'),
+      path.join(workspaceDir, 'samples', 'symlink_escape.json')
+    );
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (process.platform === 'win32' && code === 'EPERM') {
+      await fs.symlink(
+        outsideDir,
+        path.join(workspaceDir, 'samples', 'junction_escape'),
+        'junction'
+      );
+      escapeLogRelPath = 'samples/junction_escape/escape.jsonl';
+      escapeQueueRelPath = 'samples/junction_escape/escape.json';
+    } else {
+      throw err;
+    }
+  }
 
   const app = createApp({
     workspaceRoot: workspaceDir,
@@ -117,6 +136,8 @@ async function createServerFixture(
     outsideDir,
     apiToken,
     authHeaders: { Authorization: `Bearer ${apiToken}` },
+    escapeLogRelPath,
+    escapeQueueRelPath,
     close: async () => {
       await new Promise<void>((resolve, reject) => {
         server.close((err) => (err ? reject(err) : resolve()));
@@ -229,7 +250,7 @@ test('GET /api/jmap-logs/content enforces confinement, symlinks, hidden dirs, ex
 
     // Symlink escaping workspace -> 403
     const symRes = await fetch(
-      `${fixture.baseUrl}/api/jmap-logs/content?file=samples/symlink_escape.jsonl`
+      `${fixture.baseUrl}/api/jmap-logs/content?file=${fixture.escapeLogRelPath}`
     );
     assert.equal(symRes.status, 403);
 
@@ -327,7 +348,7 @@ test('POST /api/jmap-logs/events persists validated telemetry, redacts Bearer se
       method: 'POST',
       headers: { ...fixture.authHeaders, 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        targetFile: 'samples/symlink_escape.jsonl',
+        targetFile: fixture.escapeLogRelPath,
         events: [{ event: 'api_call' }],
       }),
     });
@@ -368,7 +389,7 @@ test('GET /api/batch-queues & /content validate batch queue schema and block con
 
     // Symlink escaping workspace -> 403
     const symRes = await fetch(
-      `${fixture.baseUrl}/api/batch-queues/content?file=samples/symlink_escape.json`
+      `${fixture.baseUrl}/api/batch-queues/content?file=${fixture.escapeQueueRelPath}`
     );
     assert.equal(symRes.status, 403);
 
@@ -513,12 +534,19 @@ test('JMAP API proxy injects server-side Bearer token, blocks cross-origin calls
 function getWithHost(
   baseUrl: string,
   pathName: string,
-  hostHeader: string
+  hostHeader: string,
+  extraHeaders: Record<string, string> = {}
 ): Promise<{ status: number; body: string }> {
   const url = new URL(pathName, baseUrl);
   return new Promise((resolve, reject) => {
     const req = http.request(
-      { hostname: url.hostname, port: url.port, path: url.pathname + url.search, method: 'GET', headers: { Host: hostHeader } },
+      {
+        hostname: url.hostname,
+        port: url.port,
+        path: url.pathname + url.search,
+        method: 'GET',
+        headers: { ...extraHeaders, Host: hostHeader },
+      },
       (res) => {
         let body = '';
         res.setEncoding('utf8');
@@ -614,4 +642,87 @@ test('MAIL2MAIL_REQUIRE_AUTH_FOR_LOGS=1 enables the same protection', async () =
     if (previous === undefined) delete process.env.MAIL2MAIL_REQUIRE_AUTH_FOR_LOGS;
     else process.env.MAIL2MAIL_REQUIRE_AUTH_FOR_LOGS = previous;
   }
+});
+
+test('non-loopback bind host or non-loopback Host header auto-enables log auth unless requireAuthForLogs === false', async () => {
+  // 1. Non-loopback options.host requires Bearer token even on loopback request Host
+  const boundLan = await createServerFixture({ host: '0.0.0.0' });
+  try {
+    assert.equal((await fetch(`${boundLan.baseUrl}/api/jmap-logs`)).status, 401);
+    assert.equal((await fetch(`${boundLan.baseUrl}/api/batch-queues`)).status, 401);
+    assert.equal(
+      (await fetch(`${boundLan.baseUrl}/api/jmap-logs`, { headers: boundLan.authHeaders })).status,
+      200
+    );
+  } finally {
+    await boundLan.close();
+  }
+
+  // 2. Non-loopback process.env.HOST also auto-enables log auth
+  const prevHost = process.env.HOST;
+  process.env.HOST = '192.168.1.50';
+  const envLan = await createServerFixture();
+  try {
+    assert.equal((await fetch(`${envLan.baseUrl}/api/jmap-logs`)).status, 401);
+    assert.equal(
+      (await fetch(`${envLan.baseUrl}/api/jmap-logs`, { headers: envLan.authHeaders })).status,
+      200
+    );
+  } finally {
+    await envLan.close();
+    if (prevHost === undefined) delete process.env.HOST;
+    else process.env.HOST = prevHost;
+  }
+
+  // 3. Loopback bind host with an allowed custom Host header requires Bearer auth for custom Host,
+  //    while keeping loopback Host headers unauthenticated
+  const customHost = await createServerFixture({ allowedHosts: ['mail2mail.lan'] });
+  try {
+    assert.equal((await getWithHost(customHost.baseUrl, '/api/jmap-logs', 'localhost:3000')).status, 200);
+    assert.equal((await getWithHost(customHost.baseUrl, '/api/jmap-logs', 'mail2mail.lan:3000')).status, 401);
+    assert.equal((await getWithHost(customHost.baseUrl, '/api/batch-queues', 'mail2mail.lan:3000')).status, 401);
+    assert.equal(
+      (
+        await getWithHost(
+          customHost.baseUrl,
+          '/api/jmap-logs',
+          'mail2mail.lan:3000',
+          customHost.authHeaders
+        )
+      ).status,
+      200
+    );
+  } finally {
+    await customHost.close();
+  }
+
+  // 4. Explicit requireAuthForLogs: false overrides auto-enforcement for unit tests
+  const explicitOff = await createServerFixture({
+    host: '0.0.0.0',
+    allowedHosts: ['mail2mail.lan'],
+    requireAuthForLogs: false,
+  });
+  try {
+    assert.equal((await getWithHost(explicitOff.baseUrl, '/api/jmap-logs', 'mail2mail.lan:3000')).status, 200);
+  } finally {
+    await explicitOff.close();
+  }
+});
+
+test('isWithinDirectory normalizes win32 drive-letter casing and blocks traversal/sibling/root escapes', async () => {
+  const { isWithinDirectory } = await import('../server');
+
+  // Windows drive-letter casing normalization & confinement
+  assert.equal(isWithinDirectory('C:\\workspace', 'c:\\workspace\\samples\\foo.jsonl', 'win32'), true);
+  assert.equal(isWithinDirectory('c:\\workspace', 'C:\\workspace\\foo.jsonl', 'win32'), true);
+  assert.equal(isWithinDirectory('C:\\workspace', 'c:\\workspace', 'win32'), false);
+  assert.equal(isWithinDirectory('C:\\workspace', 'C:\\workspace2\\foo.jsonl', 'win32'), false);
+  assert.equal(isWithinDirectory('C:\\workspace', 'c:\\workspace\\..\\outside\\foo.jsonl', 'win32'), false);
+  assert.equal(isWithinDirectory('C:\\workspace', 'D:\\workspace\\foo.jsonl', 'win32'), false);
+
+  // POSIX confinement
+  assert.equal(isWithinDirectory('/srv/workspace', '/srv/workspace/samples/foo.jsonl', 'linux'), true);
+  assert.equal(isWithinDirectory('/srv/workspace', '/srv/workspace', 'linux'), false);
+  assert.equal(isWithinDirectory('/srv/workspace', '/srv/workspace2/foo.jsonl', 'linux'), false);
+  assert.equal(isWithinDirectory('/srv/workspace', '/srv/workspace/../outside/foo.jsonl', 'linux'), false);
 });

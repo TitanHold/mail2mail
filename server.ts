@@ -109,13 +109,28 @@ function hasBlockedSegment(relPath: string): boolean {
   return false;
 }
 
-function isWithinDirectory(baseDir: string, candidatePath: string): boolean {
-  const normalizedBase = path.resolve(baseDir);
-  const normalizedCandidate = path.resolve(candidatePath);
-  const basePrefix = normalizedBase.endsWith(path.sep)
-    ? normalizedBase
-    : normalizedBase + path.sep;
-  return normalizedCandidate.startsWith(basePrefix);
+function normalizePlatformPath(
+  targetPath: string,
+  platform: NodeJS.Platform = process.platform
+): string {
+  const pathImpl = platform === 'win32' ? path.win32 : path.posix;
+  const resolved = pathImpl.resolve(targetPath);
+  if (platform === 'win32' && /^[a-z]:/i.test(resolved)) {
+    return resolved[0].toUpperCase() + resolved.slice(1);
+  }
+  return resolved;
+}
+
+export function isWithinDirectory(
+  baseDir: string,
+  candidatePath: string,
+  platform: NodeJS.Platform = process.platform
+): boolean {
+  const pathImpl = platform === 'win32' ? path.win32 : path.posix;
+  const normalizedBase = normalizePlatformPath(baseDir, platform);
+  const normalizedCandidate = normalizePlatformPath(candidatePath, platform);
+  const rel = pathImpl.relative(normalizedBase, normalizedCandidate);
+  return rel !== '' && !rel.startsWith('..') && !pathImpl.isAbsolute(rel);
 }
 
 export async function resolveSafeWorkspaceFile(
@@ -458,7 +473,9 @@ async function resolveSafeTelemetryWriteTarget(
   while (true) {
     try {
       const realProbe = await fs.realpath(probeDir);
-      if (realProbe !== realRoot && !isWithinDirectory(realRoot, realProbe)) {
+      const isSameRoot =
+        normalizePlatformPath(realProbe) === normalizePlatformPath(realRoot);
+      if (!isSameRoot && !isWithinDirectory(realRoot, realProbe)) {
         return {
           ok: false,
           status: 403,
@@ -534,6 +551,7 @@ async function readBoundedResponseText(res: globalThis.Response, maxBytes: numbe
 export interface CreateAppOptions {
   workspaceRoot?: string;
   maxLogBytes?: number;
+  host?: string;
   auth?: BearerAuthOptions;
   jmapToken?: string;
   jmapSessionUrl?: string;
@@ -552,8 +570,9 @@ export interface CreateAppOptions {
   allowedHosts?: string[];
   /**
    * Require the API token on the log and batch-queue endpoints, which return audit data
-   * (subjects, senders, recipients). Defaults to MAIL2MAIL_REQUIRE_AUTH_FOR_LOGS=1; off
-   * otherwise, where those endpoints rely on loopback-only access and the Host check.
+   * (subjects, senders, recipients). Enabled automatically when MAIL2MAIL_REQUIRE_AUTH_FOR_LOGS=1,
+   * when options.host / HOST is configured to a non-loopback address, or when a request's
+   * Host header is not a loopback hostname (unless requireAuthForLogs === false is explicitly set).
    */
   requireAuthForLogs?: boolean;
 }
@@ -586,14 +605,33 @@ export function createApp(options: CreateAppOptions = {}): Express {
       .filter(Boolean)
   );
 
-  const requireAuthForLogs =
-    options.requireAuthForLogs ?? (process.env.MAIL2MAIL_REQUIRE_AUTH_FOR_LOGS ?? '').trim() === '1';
+  const rawConfiguredHost = (options.host ?? process.env.HOST ?? '').trim();
+  const configuredHostname = rawConfiguredHost
+    ? (hostnameFromHostHeader(rawConfiguredHost) ?? rawConfiguredHost.toLowerCase())
+    : '';
+  const hasNonLoopbackBindHost =
+    configuredHostname !== '' && !LOOPBACK_HOSTNAMES.includes(configuredHostname);
+  const envRequireAuthForLogs =
+    (process.env.MAIL2MAIL_REQUIRE_AUTH_FOR_LOGS ?? '').trim() === '1';
+
   const logsAuth = (req: Request, res: Response, next: NextFunction): void => {
-    if (!requireAuthForLogs) {
+    if (options.requireAuthForLogs === false) {
       next();
       return;
     }
-    auth.requireBearerAuth(req, res, next);
+    const reqHostname = hostnameFromHostHeader(req.headers.host);
+    const isNonLoopbackRequestHost =
+      !reqHostname || !LOOPBACK_HOSTNAMES.includes(reqHostname);
+    if (
+      options.requireAuthForLogs === true ||
+      envRequireAuthForLogs ||
+      hasNonLoopbackBindHost ||
+      isNonLoopbackRequestHost
+    ) {
+      auth.requireBearerAuth(req, res, next);
+      return;
+    }
+    next();
   };
 
   const app = express();
@@ -972,7 +1010,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
 }
 
 async function startServer() {
-  const app = createApp({ workspaceRoot: DEFAULT_WORKSPACE_ROOT });
+  const app = createApp({ workspaceRoot: DEFAULT_WORKSPACE_ROOT, host: HOST });
   const isProd = process.env.NODE_ENV === 'production';
 
   if (!isProd) {
@@ -992,9 +1030,10 @@ async function startServer() {
 
   app.listen(PORT, HOST, () => {
     console.log(`mail2mail JMAP analytics server listening on http://${HOST.includes(':') ? `[${HOST}]` : HOST}:${PORT}`);
-    if (!LOOPBACK_HOSTNAMES.includes(HOST.toLowerCase())) {
+    const boundHostname = hostnameFromHostHeader(HOST) ?? HOST.toLowerCase();
+    if (!LOOPBACK_HOSTNAMES.includes(boundHostname)) {
       console.warn(
-        `[WARN] Listening on ${HOST}: log and batch-queue endpoints need no token and are reachable from other machines.`
+        `[INFO] Listening on non-loopback address ${HOST}: Bearer authentication is automatically required for log and batch-queue endpoints.`
       );
     }
   });

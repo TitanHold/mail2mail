@@ -1,6 +1,6 @@
 # Contributors, Attribution & Sources
 
-`mail2mail` is a universal, RFC-compliant email and mailbox migration toolkit developed through a collaborative synthesis of community open-source contributions, real-world forensic migration practices, and advanced agentic AI engineering.
+`mail2mail` ([`TitanHold/mail2mail`](https://github.com/TitanHold/mail2mail)) is a universal, RFC-compliant email and mailbox migration toolkit developed through a collaborative synthesis of community open-source contributions, real-world forensic migration practices, and advanced agentic AI engineering.
 
 Every contributor, source repository, community fork author, and AI model that contributed to the architecture, hardening, and resilience of this project is gratefully acknowledged and credited below.
 
@@ -8,7 +8,7 @@ Every contributor, source repository, community fork author, and AI model that c
 
 ## 1. Project Maintainer & Lead
 
-- **mail2mail Maintainers ([@adpaolucci](https://github.com/adpaolucci))**  
+- **TitanHold / mail2mail Maintainers ([@adpaolucci](https://github.com/adpaolucci)) — [`TitanHold/mail2mail`](https://github.com/TitanHold/mail2mail)**  
   Project creator, architect, and lead maintainer. Directed the unification of disparate email migration tools into a single, high-fidelity, cross-platform CLI suite (`mail2mail`, `mail2eml`, `mail2mbox`, `mail2pst`), established the zero-data-loss standard, and guided the complete RFC compliance and production hardening roadmap.
 
 ---

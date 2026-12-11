@@ -221,3 +221,7 @@ srcconvo.pdf
 
 # Keep sample files
 !samples/**
+
+# Node.js / TypeScript dependencies & build output
+node_modules/
+dist/

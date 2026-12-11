@@ -72,7 +72,10 @@ jobs:
           node-version: "22"
 
       - name: Install dependencies
-        run: npm install --no-audit --no-fund --ignore-scripts
+        run: npm install --no-fund --ignore-scripts
+
+      - name: Audit dependencies for high/critical vulnerabilities
+        run: npm audit --audit-level=high
 
       - name: Type check
         run: npm run lint
