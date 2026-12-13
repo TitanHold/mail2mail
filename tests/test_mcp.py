@@ -671,8 +671,25 @@ class TestMail2Mcp(unittest.TestCase):
                 )["error"]["code"],
                 -32003,
             )
+            dry_conv = mail2mcp.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4019,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "mail2mail_convert",
+                        "arguments": {
+                            "source": os.path.join(tmpdir, "in.mbox"),
+                            "destination": target,
+                            "dry_run": True,
+                        },
+                    },
+                },
+                dry_run_only=True,
+            )
+            issued_dry_snap = json.loads(dry_conv["result"]["content"][0]["text"])["rollback_snapshot"]
             dry_rb = mail2mcp.handle_jsonrpc(
-                {"jsonrpc": "2.0", "id": 402, "method": "guap/rollback", "params": {"snapshot": snap, "dry_run": True}},
+                {"jsonrpc": "2.0", "id": 402, "method": "guap/rollback", "params": {"snapshot": issued_dry_snap, "dry_run": True}},
                 dry_run_only=True,
             )
             self.assertEqual(dry_rb["result"]["structuredContent"]["status"], "dry_run")
@@ -1208,6 +1225,187 @@ class TestMail2Mcp(unittest.TestCase):
             self.assertEqual(bdata["kind"], "batch_queue")
             self.assertGreater(bdata["rows_exported"], 0)
             self.assertTrue(os.path.isfile(batch_csv))
+
+    def test_guap_rollback_snapshot_authentication_and_replay_protection(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src_mbox = os.path.join(tmpdir, "src.mbox")
+            with open(src_mbox, "wb") as f:
+                f.write(b"From a@b.com Fri Nov 6 10:00:00 2026\r\nFrom: a@b.com\r\nSubject: S\r\n\r\nBody\r\n")
+
+            victim = os.path.join(tmpdir, "victim.eml")
+            with open(victim, "wb") as f:
+                f.write(b"keep me")
+
+            # 1. Forged snapshots (never server-issued, missing, or non-string snapshot_id) -> -32003
+            base_forged = {
+                "snapshot_id": "rb-forged-9999",
+                "action": "mail2mail_convert",
+                "target": victim,
+                "captured_at_utc": "2026-12-01T00:00:00Z",
+                "before_state": {"destination": victim, "dest_existed": False, "parent_existed": True},
+                "restore_hint": "Remove victim.eml",
+                "restorable": True,
+            }
+            for rb_params, kwargs in [
+                ({"snapshot": base_forged, "dry_run": True}, {"dry_run_only": True}),
+                ({"snapshot": base_forged, "confirm_destructive": True}, {"allow_mutating": True}),
+                ({"snapshot": {k: v for k, v in base_forged.items() if k != "snapshot_id"}, "confirm_destructive": True}, {"allow_mutating": True}),
+                ({"snapshot": dict(base_forged, snapshot_id=None), "confirm_destructive": True}, {"allow_mutating": True}),
+                ({"snapshot": dict(base_forged, snapshot_id=""), "confirm_destructive": True}, {"allow_mutating": True}),
+                ({"snapshot": dict(base_forged, snapshot_id=123), "confirm_destructive": True}, {"allow_mutating": True}),
+                ({"snapshot": dict(base_forged, snapshot_id={}), "confirm_destructive": True}, {"allow_mutating": True}),
+            ]:
+                resp = mail2mcp.handle_jsonrpc(
+                    {"jsonrpc": "2.0", "id": 900, "method": "guap/rollback", "params": rb_params},
+                    **kwargs,
+                )
+                self.assertEqual(resp["error"]["code"], -32003, f"expected -32003 for {rb_params}: {resp}")
+            self.assertTrue(os.path.exists(victim))
+
+            # 2. Dry-run-issued snapshot works for dry_run=True preview, rejected (-32003) on live rollback
+            dry_target = os.path.join(tmpdir, "dry_out")
+            dry_resp = mail2mcp.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 901,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "mail2mail_convert",
+                        "arguments": {"source": src_mbox, "destination": dry_target, "dry_run": True},
+                    },
+                },
+                dry_run_only=True,
+            )
+            dry_snap = json.loads(dry_resp["result"]["content"][0]["text"])["rollback_snapshot"]
+
+            dry_preview = mail2mcp.handle_jsonrpc(
+                {"jsonrpc": "2.0", "id": 902, "method": "guap/rollback", "params": {"snapshot": dry_snap, "dry_run": True}},
+                allow_mutating=True,
+            )
+            self.assertEqual(dry_preview["result"]["structuredContent"]["status"], "dry_run")
+
+            os.makedirs(dry_target, exist_ok=True)
+            dry_on_live = mail2mcp.handle_jsonrpc(
+                {"jsonrpc": "2.0", "id": 903, "method": "guap/rollback", "params": {"snapshot": dry_snap, "confirm_destructive": True}},
+                allow_mutating=True,
+            )
+            self.assertEqual(dry_on_live["error"]["code"], -32003)
+            self.assertTrue(os.path.isdir(dry_target))
+
+            # 3. Live-issued snapshot: reject tampered variants (-32003), allow dry-run->live, reject replay (-32003)
+            conv_dest = os.path.join(tmpdir, "live_eml_out")
+            live_resp = mail2mcp.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 904,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "mail2mail_convert",
+                        "arguments": {
+                            "source": src_mbox,
+                            "destination": conv_dest,
+                            "target_format": "eml",
+                            "confirm_destructive": True,
+                        },
+                    },
+                },
+                allow_mutating=True,
+            )
+            self.assertFalse(live_resp["result"]["isError"])
+            live_snap = json.loads(live_resp["result"]["content"][0]["text"])["rollback_snapshot"]
+            self.assertTrue(os.path.isdir(conv_dest))
+
+            tamper_dest = json.loads(json.dumps(live_snap))
+            tamper_dest["before_state"]["destination"] = victim
+
+            tamper_target = json.loads(json.dumps(live_snap))
+            tamper_target["target"] = victim
+
+            tamper_hint = json.loads(json.dumps(live_snap))
+            tamper_hint["restore_hint"] = "tampered"
+
+            tamper_extra = json.loads(json.dumps(live_snap))
+            tamper_extra["extra"] = True
+
+            tamper_bool_int = json.loads(json.dumps(live_snap))
+            tamper_bool_int["before_state"]["dest_existed"] = 0
+
+            for bad_snap in (tamper_dest, tamper_target, tamper_hint, tamper_extra, tamper_bool_int):
+                bad_rb = mail2mcp.handle_jsonrpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 905,
+                        "method": "guap/rollback",
+                        "params": {"snapshot": bad_snap, "confirm_destructive": True},
+                    },
+                    allow_mutating=True,
+                )
+                self.assertEqual(bad_rb["error"]["code"], -32003)
+            self.assertTrue(os.path.exists(victim))
+            self.assertTrue(os.path.isdir(conv_dest))
+
+            # Untampered dry_run preview succeeds without consuming snapshot
+            live_dry_rb = mail2mcp.handle_jsonrpc(
+                {"jsonrpc": "2.0", "id": 906, "method": "guap/rollback", "params": {"snapshot": live_snap, "dry_run": True}},
+                allow_mutating=True,
+            )
+            self.assertEqual(live_dry_rb["result"]["structuredContent"]["status"], "dry_run")
+            self.assertTrue(os.path.isdir(conv_dest))
+
+            # Untampered live rollback succeeds and pops snapshot
+            live_rb = mail2mcp.handle_jsonrpc(
+                {"jsonrpc": "2.0", "id": 907, "method": "guap/rollback", "params": {"snapshot": live_snap, "confirm_destructive": True}},
+                allow_mutating=True,
+            )
+            self.assertEqual(live_rb["result"]["structuredContent"]["status"], "rolled_back")
+            self.assertFalse(os.path.exists(conv_dest))
+
+            # Post-rollback replay must fail (-32003) even if destination is recreated
+            os.makedirs(conv_dest, exist_ok=True)
+            for replay_params in (
+                {"snapshot": live_snap, "confirm_destructive": True},
+                {"snapshot": live_snap, "dry_run": True},
+            ):
+                replay_rb = mail2mcp.handle_jsonrpc(
+                    {"jsonrpc": "2.0", "id": 908, "method": "guap/rollback", "params": replay_params},
+                    allow_mutating=True,
+                )
+                self.assertEqual(replay_rb["error"]["code"], -32003)
+            self.assertTrue(os.path.isdir(conv_dest))
+
+            # 4. Bounded registry evicts oldest entry beyond _MAX_ISSUED_SNAPSHOTS (1024)
+            issued_snaps = []
+            for idx in range(mail2mcp._MAX_ISSUED_SNAPSHOTS + 1):
+                r = mail2mcp.handle_jsonrpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1000 + idx,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "mail2mail_convert",
+                            "arguments": {
+                                "source": src_mbox,
+                                "destination": os.path.join(tmpdir, f"bounded_{idx}"),
+                                "dry_run": True,
+                            },
+                        },
+                    },
+                    dry_run_only=True,
+                )
+                issued_snaps.append(json.loads(r["result"]["content"][0]["text"])["rollback_snapshot"])
+            self.assertEqual(len(mail2mcp._ISSUED_SNAPSHOTS), mail2mcp._MAX_ISSUED_SNAPSHOTS)
+
+            evicted_rb = mail2mcp.handle_jsonrpc(
+                {"jsonrpc": "2.0", "id": 909, "method": "guap/rollback", "params": {"snapshot": issued_snaps[0], "dry_run": True}},
+                dry_run_only=True,
+            )
+            self.assertEqual(evicted_rb["error"]["code"], -32003)
+
+            latest_rb = mail2mcp.handle_jsonrpc(
+                {"jsonrpc": "2.0", "id": 910, "method": "guap/rollback", "params": {"snapshot": issued_snaps[-1], "dry_run": True}},
+                dry_run_only=True,
+            )
+            self.assertEqual(latest_rb["result"]["structuredContent"]["status"], "dry_run")
 
 
 if __name__ == "__main__":

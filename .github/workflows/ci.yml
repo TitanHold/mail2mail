@@ -38,7 +38,7 @@ jobs:
           cache-dependency-path: pyproject.toml
 
       - name: Compile all Python modules
-        run: python -m py_compile mail_formats.py mail_rtf.py mail_audit.py mail_filter.py mail_shutdown.py mail2mail.py mail2eml.py mail2mbox.py mail2pst.py mail2jmap.py mail2mcp.py file_picker.py
+        run: python -m py_compile file_picker.py jmap_logger.py mail_formats.py mail_rtf.py mail_audit.py mail_filter.py mail_progress.py mail_shutdown.py mail_validate.py mail_batch.py mail_csv_export.py mail_inspect.py mail_io_utils.py mail2mail.py mail2eml.py mail2mbox.py mail2pst.py mail2jmap.py mail2mcp.py
 
       - name: Upgrade pip
         run: python -m pip install --upgrade pip
@@ -71,14 +71,19 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.4.4"
+
       - name: Install dependencies
-        run: npm install --no-fund --ignore-scripts
+        run: bun install --frozen-lockfile --ignore-scripts
 
       - name: Audit dependencies for high/critical vulnerabilities
-        run: npm audit --audit-level=high
+        run: bun audit --audit-level=high
 
       - name: Type check
-        run: npm run lint
+        run: bun run lint
 
       - name: Run server and UI logic tests (includes the Host-header and auth checks)
-        run: npm run test:ui-logic
+        run: bun run test:ui-logic

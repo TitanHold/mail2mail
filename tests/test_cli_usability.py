@@ -68,7 +68,7 @@ class TestCliUsability(unittest.TestCase):
             os.makedirs(os.path.join(maildir, "cur"))
             os.makedirs(os.path.join(maildir, "new"))
             os.makedirs(os.path.join(maildir, "tmp"))
-            with open(os.path.join(maildir, "cur", "1700000000.1.host:2,S"), "wb") as f:
+            with open(os.path.join(maildir, "cur", "1700000000.1.host;2,S"), "wb") as f:
                 f.write(b"Subject: Maildir test\n\nBody\n")
 
             buf = io.StringIO()

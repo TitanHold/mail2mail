@@ -9,6 +9,7 @@ AutoGPT) over standard JSON-RPC 2.0 stdio transport.
 
 from __future__ import annotations
 
+import copy
 import csv
 import hashlib
 import itertools
@@ -21,8 +22,9 @@ import subprocess
 import sys
 import threading
 import time
+from collections import OrderedDict
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import mail_audit
 import mail_batch
@@ -729,6 +731,8 @@ def get_tools_manifest() -> List[Dict[str, Any]]:
 
 _SNAPSHOT_SEQ = itertools.count(1)
 _SNAPSHOT_LOCK = threading.Lock()
+_MAX_ISSUED_SNAPSHOTS = 1024
+_ISSUED_SNAPSHOTS: OrderedDict[str, Tuple[Dict[str, Any], bool]] = OrderedDict()
 _MAX_INLINE_BACKUP_BYTES = 4 * 1024 * 1024
 _ROLLBACK_ACTIONS = (
     "mail2mail_convert",
@@ -739,26 +743,39 @@ _ROLLBACK_ACTIONS = (
 )
 
 
+def _canonical_snapshot_json(snapshot: Dict[str, Any]) -> Optional[str]:
+    try:
+        return json.dumps(snapshot, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError):
+        return None
+
+
 def _build_rollback_snapshot(
     action: str,
     target: str,
     before_state: Dict[str, Any],
     restore_hint: str,
     restorable: bool = True,
+    is_live_issued: bool = False,
 ) -> Dict[str, Any]:
-    with _SNAPSHOT_LOCK:
-        seq = next(_SNAPSHOT_SEQ)
     unix_ms = int(time.time() * 1000)
     captured_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    return {
-        "snapshot_id": f"rb-{unix_ms}-{seq:04d}",
-        "action": action,
-        "target": target,
-        "captured_at_utc": captured_at,
-        "before_state": before_state,
-        "restore_hint": restore_hint,
-        "restorable": bool(restorable),
-    }
+    with _SNAPSHOT_LOCK:
+        seq = next(_SNAPSHOT_SEQ)
+        snapshot_id = f"rb-{unix_ms}-{seq:04d}"
+        snapshot = {
+            "snapshot_id": snapshot_id,
+            "action": action,
+            "target": target,
+            "captured_at_utc": captured_at,
+            "before_state": copy.deepcopy(before_state),
+            "restore_hint": restore_hint,
+            "restorable": bool(restorable),
+        }
+        _ISSUED_SNAPSHOTS[snapshot_id] = (copy.deepcopy(snapshot), bool(is_live_issued))
+        while len(_ISSUED_SNAPSHOTS) > _MAX_ISSUED_SNAPSHOTS:
+            _ISSUED_SNAPSHOTS.popitem(last=False)
+    return snapshot
 
 
 def _json_type_name(val: Any) -> str:
@@ -1334,6 +1351,7 @@ def handle_jsonrpc(
                         pre,
                         f"Remove converted output '{pre['destination']}'",
                         restorable=restorable,
+                        is_live_issued=False,
                     )
                 elif name == "mail2mail_audit":
                     pre = _capture_audit_prestate(args)
@@ -1344,6 +1362,7 @@ def handle_jsonrpc(
                         pre,
                         f"Restore or remove audit CSV '{pre['output_csv']}'",
                         restorable=restorable,
+                        is_live_issued=False,
                     )
                 elif name == "mail2mail_split":
                     pre = _capture_split_prestate(args)
@@ -1353,6 +1372,7 @@ def handle_jsonrpc(
                         pre,
                         f"Remove split volumes created in '{pre['destination_dir']}'",
                         restorable=True,
+                        is_live_issued=False,
                     )
                 elif name == "mail2mail_batch":
                     pre = _capture_batch_prestate(args)
@@ -1362,6 +1382,7 @@ def handle_jsonrpc(
                         pre,
                         f"Remove newly created batch targets from '{pre['manifest_path']}'",
                         restorable=True,
+                        is_live_issued=False,
                     )
                 elif name == "mail2mail_export_csv":
                     pre = _capture_export_csv_prestate(args)
@@ -1372,6 +1393,7 @@ def handle_jsonrpc(
                         pre,
                         f"Restore or remove exported CSV '{pre['output_path']}'",
                         restorable=restorable,
+                        is_live_issued=False,
                     )
             elif name == "mail2mail_info":
                 res = get_system_info()
@@ -1403,6 +1425,7 @@ def handle_jsonrpc(
                     pre,
                     hint,
                     restorable=restorable,
+                    is_live_issued=True,
                 )
             elif name == "mail2mail_audit":
                 is_mut = _is_mutating_call(name, args)
@@ -1423,6 +1446,7 @@ def handle_jsonrpc(
                         pre,
                         f"Restore or remove audit CSV '{pre['output_csv']}'",
                         restorable=restorable,
+                        is_live_issued=True,
                     )
             elif name == "mail2mail_split":
                 pre = _capture_split_prestate(args)
@@ -1451,6 +1475,7 @@ def handle_jsonrpc(
                     pre,
                     hint,
                     restorable=restorable,
+                    is_live_issued=True,
                 )
             elif name == "mail2mail_validate":
                 res = run_validate(
@@ -1487,6 +1512,7 @@ def handle_jsonrpc(
                     pre,
                     f"Remove {len(pre['created_targets'])} newly created batch target(s)",
                     restorable=restorable,
+                    is_live_issued=True,
                 )
             elif name == "mail2mail_export_csv":
                 pre = _capture_export_csv_prestate(args)
@@ -1514,6 +1540,7 @@ def handle_jsonrpc(
                     pre,
                     f"Restore or remove exported CSV '{pre['output_path']}'",
                     restorable=restorable,
+                    is_live_issued=True,
                 )
             else:
                 return {
@@ -1614,8 +1641,49 @@ def handle_jsonrpc(
                 "error": {"code": -32601, "message": f"Method not found: unknown rollback action '{action}'"},
             }
 
+        snapshot_id = snapshot.get("snapshot_id")
+        submitted_canon = _canonical_snapshot_json(snapshot)
+        with _SNAPSHOT_LOCK:
+            entry = (
+                _ISSUED_SNAPSHOTS.get(snapshot_id)
+                if isinstance(snapshot_id, str) and snapshot_id.strip()
+                else None
+            )
+            if entry is None:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32003,
+                        "message": "SAFETY REFUSAL: unknown, forged, or already consumed rollback snapshot",
+                    },
+                }
+            raw_stored_snapshot, is_live_issued = entry
+            if not dry_run and not is_live_issued:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32003,
+                        "message": "SAFETY REFUSAL: dry-run rollback snapshot cannot be executed as a live rollback",
+                    },
+                }
+            stored_canon = _canonical_snapshot_json(raw_stored_snapshot)
+            if submitted_canon is None or stored_canon is None or submitted_canon != stored_canon:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32003,
+                        "message": "SAFETY REFUSAL: rollback snapshot does not match server-issued state",
+                    },
+                }
+            stored_snapshot = copy.deepcopy(raw_stored_snapshot)
+            if not dry_run:
+                _ISSUED_SNAPSHOTS.pop(snapshot_id, None)
+
         try:
-            rb_res = _execute_rollback(snapshot, dry_run=dry_run)
+            rb_res = _execute_rollback(stored_snapshot, dry_run=dry_run)
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
