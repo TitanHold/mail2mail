@@ -123,7 +123,7 @@ class TestEstimateWorkload(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             for sub in ("cur", "new", "tmp"):
                 os.makedirs(os.path.join(td, sub))
-            with open(os.path.join(td, "cur", "1001:2,S"), "wb") as f:
+            with open(os.path.join(td, "cur", "1001;2,S"), "wb") as f:
                 f.write(_make_sample_eml(1))
             with open(os.path.join(td, "new", "1002"), "wb") as f:
                 f.write(_make_sample_eml(2))

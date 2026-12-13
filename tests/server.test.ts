@@ -709,20 +709,118 @@ test('non-loopback bind host or non-loopback Host header auto-enables log auth u
   }
 });
 
-test('isWithinDirectory normalizes win32 drive-letter casing and blocks traversal/sibling/root escapes', async () => {
+test('isWithinDirectory normalizes win32 casing/UNC shares and blocks traversal/sibling/root escapes', async () => {
   const { isWithinDirectory } = await import('../server');
 
-  // Windows drive-letter casing normalization & confinement
+  // Windows drive-letter, directory, and UNC share casing normalization & confinement
   assert.equal(isWithinDirectory('C:\\workspace', 'c:\\workspace\\samples\\foo.jsonl', 'win32'), true);
+  assert.equal(isWithinDirectory('C:\\Workspace', 'c:\\workspace\\samples\\foo.jsonl', 'win32'), true);
+  assert.equal(isWithinDirectory('c:\\Workspace\\SubDir', 'C:\\workspace\\subdir\\samples\\foo.jsonl', 'win32'), true);
   assert.equal(isWithinDirectory('c:\\workspace', 'C:\\workspace\\foo.jsonl', 'win32'), true);
   assert.equal(isWithinDirectory('C:\\workspace', 'c:\\workspace', 'win32'), false);
   assert.equal(isWithinDirectory('C:\\workspace', 'C:\\workspace2\\foo.jsonl', 'win32'), false);
   assert.equal(isWithinDirectory('C:\\workspace', 'c:\\workspace\\..\\outside\\foo.jsonl', 'win32'), false);
   assert.equal(isWithinDirectory('C:\\workspace', 'D:\\workspace\\foo.jsonl', 'win32'), false);
+  assert.equal(isWithinDirectory('C:\\Workspace', 'c:\\', 'win32'), false);
+  assert.equal(isWithinDirectory('C:\\Workspace', 'c:\\workspace\\..notes.jsonl', 'win32'), true);
+  assert.equal(isWithinDirectory('\\\\Server\\Share', '\\\\server\\share\\samples\\foo.jsonl', 'win32'), true);
+  assert.equal(isWithinDirectory('\\\\Server\\Share', '\\\\server\\share', 'win32'), false);
+  assert.equal(isWithinDirectory('\\\\Server\\Share', '\\\\server\\other\\foo.jsonl', 'win32'), false);
 
   // POSIX confinement
   assert.equal(isWithinDirectory('/srv/workspace', '/srv/workspace/samples/foo.jsonl', 'linux'), true);
+  assert.equal(isWithinDirectory('/srv/workspace', '/srv/workspace/..notes.jsonl', 'linux'), true);
   assert.equal(isWithinDirectory('/srv/workspace', '/srv/workspace', 'linux'), false);
+  assert.equal(isWithinDirectory('/srv/workspace', '/srv', 'linux'), false);
   assert.equal(isWithinDirectory('/srv/workspace', '/srv/workspace2/foo.jsonl', 'linux'), false);
   assert.equal(isWithinDirectory('/srv/workspace', '/srv/workspace/../outside/foo.jsonl', 'linux'), false);
+});
+
+test('mixed-case IGNORED_DIRS (SRC, Tests, Node_Modules) are excluded from discovery and blocked from read/write', async () => {
+  const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'mail2mail-mixed-case-test-'));
+  const workspaceDir = path.join(tempRoot, 'workspace');
+  const apiToken = 'mixed-case-test-token';
+  const authHeaders = { Authorization: `Bearer ${apiToken}`, 'Content-Type': 'application/json' };
+
+  await fs.mkdir(path.join(workspaceDir, 'samples'), { recursive: true });
+  for (const dir of ['SRC', 'Tests', 'Node_Modules']) {
+    await fs.mkdir(path.join(workspaceDir, dir), { recursive: true });
+  }
+
+  const validLog = JSON.stringify({
+    ts: '2026-03-01T10:00:00Z',
+    run_id: 'run-mixed',
+    event: 'sync_start',
+    level: 'INFO',
+  });
+  const validQueue = JSON.stringify({
+    name: 'Mixed Case Queue',
+    status: 'completed',
+    jobs: [{ id: 'j1', source: 'in.mbox', target: 'out.eml', status: 'completed' }],
+  });
+
+  await fs.writeFile(path.join(workspaceDir, 'samples', 'valid.jsonl'), validLog, 'utf-8');
+  await fs.writeFile(path.join(workspaceDir, 'samples', 'valid_queue.json'), validQueue, 'utf-8');
+  for (const dir of ['SRC', 'Tests', 'Node_Modules']) {
+    await fs.writeFile(path.join(workspaceDir, dir, 'ignored.jsonl'), validLog, 'utf-8');
+    await fs.writeFile(path.join(workspaceDir, dir, 'ignored_queue.json'), validQueue, 'utf-8');
+  }
+
+  const app = createApp({
+    workspaceRoot: workspaceDir,
+    auth: { apiToken },
+  });
+  const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const addr = server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const logsRes = await fetch(`${baseUrl}/api/jmap-logs`);
+    assert.equal(logsRes.status, 200);
+    const logsBody = (await logsRes.json()) as { files: Array<{ file: string }> };
+    assert.deepEqual(
+      logsBody.files.map((f) => f.file),
+      ['samples/valid.jsonl']
+    );
+
+    const queuesRes = await fetch(`${baseUrl}/api/batch-queues`);
+    assert.equal(queuesRes.status, 200);
+    const queuesBody = (await queuesRes.json()) as { files: Array<{ file: string }> };
+    assert.deepEqual(
+      queuesBody.files.map((f) => f.file),
+      ['samples/valid_queue.json']
+    );
+
+    for (const dir of ['SRC', 'Tests', 'Node_Modules']) {
+      const readLog = await fetch(`${baseUrl}/api/jmap-logs/content?file=${dir}/ignored.jsonl`);
+      assert.equal(readLog.status, 403, `${dir}/ignored.jsonl read should be 403`);
+
+      const readSlashLog = await fetch(
+        `${baseUrl}/api/jmap-logs/content?file=${encodeURIComponent(`${dir}\\ignored.jsonl`)}`
+      );
+      assert.equal(readSlashLog.status, 403, `${dir}\\ignored.jsonl read should be 403`);
+
+      const readQueue = await fetch(
+        `${baseUrl}/api/batch-queues/content?file=${dir}/ignored_queue.json`
+      );
+      assert.equal(readQueue.status, 403, `${dir}/ignored_queue.json read should be 403`);
+
+      const writeLog = await fetch(`${baseUrl}/api/jmap-logs/events`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          targetFile: `${dir}/pwn.jsonl`,
+          events: [{ event: 'api_call' }],
+        }),
+      });
+      assert.equal(writeLog.status, 403, `${dir}/pwn.jsonl write should be 403`);
+    }
+  } finally {
+    await new Promise<void>((resolve, reject) => {
+      server.close((err) => (err ? reject(err) : resolve()));
+    });
+    await fs.rm(tempRoot, { recursive: true, force: true });
+  }
 });

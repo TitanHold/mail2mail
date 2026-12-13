@@ -93,7 +93,7 @@ function hasBlockedSegment(relPath: string): boolean {
   if (!relPath || relPath === '.' || relPath.startsWith('..')) {
     return true;
   }
-  const segments = relPath.split(path.sep).filter(Boolean);
+  const segments = relPath.split(/[\\/]/).filter(Boolean);
   if (segments.length === 0) return true;
 
   for (let i = 0; i < segments.length; i += 1) {
@@ -102,7 +102,7 @@ function hasBlockedSegment(relPath: string): boolean {
       return true;
     }
     const isDirSegment = i < segments.length - 1;
-    if (isDirSegment && IGNORED_DIRS.has(seg)) {
+    if (isDirSegment && IGNORED_DIRS.has(seg.toLowerCase())) {
       return true;
     }
   }
@@ -115,10 +115,7 @@ function normalizePlatformPath(
 ): string {
   const pathImpl = platform === 'win32' ? path.win32 : path.posix;
   const resolved = pathImpl.resolve(targetPath);
-  if (platform === 'win32' && /^[a-z]:/i.test(resolved)) {
-    return resolved[0].toUpperCase() + resolved.slice(1);
-  }
-  return resolved;
+  return platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
 export function isWithinDirectory(
@@ -130,7 +127,12 @@ export function isWithinDirectory(
   const normalizedBase = normalizePlatformPath(baseDir, platform);
   const normalizedCandidate = normalizePlatformPath(candidatePath, platform);
   const rel = pathImpl.relative(normalizedBase, normalizedCandidate);
-  return rel !== '' && !rel.startsWith('..') && !pathImpl.isAbsolute(rel);
+  return (
+    rel !== '' &&
+    rel !== '..' &&
+    !rel.startsWith('..' + pathImpl.sep) &&
+    !pathImpl.isAbsolute(rel)
+  );
 }
 
 export async function resolveSafeWorkspaceFile(
@@ -286,7 +288,7 @@ export async function discoverJmapLogFiles(
       if (entry.isSymbolicLink()) continue;
       const fullPath = path.join(dirPath, entry.name);
       if (entry.isDirectory()) {
-        if (!IGNORED_DIRS.has(entry.name)) {
+        if (!IGNORED_DIRS.has(entry.name.toLowerCase())) {
           await scanDir(fullPath, depth + 1);
         }
       } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.jsonl')) {
@@ -371,7 +373,7 @@ export async function discoverBatchQueueFiles(
       if (entry.isSymbolicLink()) continue;
       const fullPath = path.join(dirPath, entry.name);
       if (entry.isDirectory()) {
-        if (!IGNORED_DIRS.has(entry.name)) {
+        if (!IGNORED_DIRS.has(entry.name.toLowerCase())) {
           await scanDir(fullPath, depth + 1);
         }
       } else if (
