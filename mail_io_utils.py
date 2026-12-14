@@ -15,6 +15,7 @@ import tempfile
 from typing import Any
 
 CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_CSV_FORMULA_LEAD_TRIGGERS = ("=", "+", "-", "@", "\uff1d", "\uff0b", "\uff0d", "\uff20")
 _PLAIN_NUMBER_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
 
 
@@ -53,9 +54,9 @@ def csv_formula_safe_str(text: str, *, allow_plain_numbers: bool = False) -> str
     """Neutralize spreadsheet formula-injection prefixes on untrusted string cells."""
     if not text:
         return ""
-    stripped_leading = text.lstrip(" \t")
+    stripped_leading = text.lstrip(" \t\r\n\v\f\ufeff")
     if text[0] in CSV_FORMULA_PREFIXES or (
-        stripped_leading and stripped_leading[0] in ("=", "+", "-", "@")
+        stripped_leading and stripped_leading[0] in _CSV_FORMULA_LEAD_TRIGGERS
     ):
         if allow_plain_numbers and _PLAIN_NUMBER_RE.match(text):
             return text
