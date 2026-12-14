@@ -3,6 +3,7 @@
 tests/test_mcp.py — Unit tests for mail2mail Model Context Protocol (MCP) server
 """
 
+import io
 import json
 import os
 import subprocess
@@ -256,15 +257,22 @@ class TestMail2Mcp(unittest.TestCase):
             cwd = os.getcwd()
             try:
                 os.chdir(tmpdir)
-                ok_proc = MagicMock(returncode=0, stdout="ok", stderr="")
-                with patch("mail2mcp.subprocess.run", return_value=ok_proc) as mock_run:
+                def _make_ok_popen(*args, **kwargs):
+                    p = MagicMock()
+                    p.stdout = io.BytesIO(b"ok")
+                    p.stderr = io.BytesIO(b"")
+                    p.returncode = 0
+                    p.wait.return_value = 0
+                    return p
+
+                with patch("mail2mcp.subprocess.Popen", side_effect=_make_ok_popen) as mock_popen:
                     mail2mcp.run_convert(
                         "-fakeflag.mbox",
                         "-dest.eml",
                         target_format="eml",
                         audit_log="-audit.csv",
                     )
-                    cmd = mock_run.call_args[0][0]
+                    cmd = mock_popen.call_args[0][0]
                     # Neither positional source, destination, nor --audit-log value starts with '-'
                     self.assertFalse(cmd[3].startswith("-"))
                     self.assertFalse(cmd[4].startswith("-"))
@@ -273,14 +281,14 @@ class TestMail2Mcp(unittest.TestCase):
 
                     # run_split (eml/mbox positional and pst flag forms) must also never pass leading-'-' paths
                     mail2mcp.run_split("-fakeflag.mbox", "-split-out", target_format="eml")
-                    split_cmd = mock_run.call_args[0][0]
+                    split_cmd = mock_popen.call_args[0][0]
                     self.assertFalse(split_cmd[3].startswith("-"))
                     self.assertFalse(split_cmd[4].startswith("-"))
 
                 with patch("mail2mcp.get_system_info", return_value={"pst_export_supported_locally": True}):
-                    with patch("mail2mcp.subprocess.run", return_value=ok_proc) as mock_run:
+                    with patch("mail2mcp.subprocess.Popen", side_effect=_make_ok_popen) as mock_popen:
                         mail2mcp.run_split("-fakeflag.mbox", "-split-pst", target_format="pst")
-                        pst_cmd = mock_run.call_args[0][0]
+                        pst_cmd = mock_popen.call_args[0][0]
                         self.assertFalse(pst_cmd[pst_cmd.index("--src") + 1].startswith("-"))
                         self.assertFalse(pst_cmd[pst_cmd.index("--out-dir") + 1].startswith("-"))
 
@@ -389,24 +397,31 @@ class TestMail2Mcp(unittest.TestCase):
                 f.write(b"From a@b.com Fri Nov 6 10:00:00 2026\r\nFrom: a@b.com\r\nSubject: S\r\n\r\nBody\r\n")
             out_dir = os.path.join(tmpdir, "out")
 
-            ok_proc = MagicMock(returncode=0, stdout="ok", stderr="")
-            with patch("mail2mcp.subprocess.run", return_value=ok_proc) as mock_run:
+            def _make_ok_popen(*args, **kwargs):
+                p = MagicMock()
+                p.stdout = io.BytesIO(b"ok")
+                p.stderr = io.BytesIO(b"")
+                p.returncode = 0
+                p.wait.return_value = 0
+                return p
+
+            with patch("mail2mcp.subprocess.Popen", side_effect=_make_ok_popen) as mock_popen:
                 mail2mcp.run_split(src, out_dir, split_by="year", target_format="eml")
-                eml_cmd = mock_run.call_args[0][0]
+                eml_cmd = mock_popen.call_args[0][0]
                 self.assertIn("--layout", eml_cmd)
                 self.assertIn("year", eml_cmd)
                 self.assertNotIn("--split-by", eml_cmd)
 
                 mail2mcp.run_split(src, out_dir, split_by="year", target_format="mbox")
-                mbox_cmd = mock_run.call_args[0][0]
+                mbox_cmd = mock_popen.call_args[0][0]
                 self.assertIn("--layout", mbox_cmd)
                 self.assertIn("year", mbox_cmd)
                 self.assertNotIn("--split-by", mbox_cmd)
 
             with patch("mail2mcp.get_system_info", return_value={"pst_export_supported_locally": True}):
-                with patch("mail2mcp.subprocess.run", return_value=ok_proc) as mock_run:
+                with patch("mail2mcp.subprocess.Popen", side_effect=_make_ok_popen) as mock_popen:
                     mail2mcp.run_split(src, out_dir, max_volume_mb=512, split_by="size", target_format="pst")
-                    pst_cmd = mock_run.call_args[0][0]
+                    pst_cmd = mock_popen.call_args[0][0]
                     self.assertIn("--src", pst_cmd)
                     self.assertIn("--out-dir", pst_cmd)
                     self.assertIn("--max-pst-size", pst_cmd)
@@ -478,11 +493,15 @@ class TestMail2Mcp(unittest.TestCase):
                 f.write(b"From a@b.com Fri Nov 6 10:00:00 2026\r\nFrom: a@b.com\r\nSubject: S\r\n\r\nBody\r\n")
             out_dir = os.path.join(tmpdir, "out")
 
-            # TimeoutExpired is converted into clean RuntimeError
-            with patch(
-                "mail2mcp.subprocess.run",
-                side_effect=subprocess.TimeoutExpired(cmd=["mail2mail.py"], timeout=1),
-            ):
+            # TimeoutExpired is converted into clean RuntimeError and kills child process
+            def _make_timeout_popen(*args, **kwargs):
+                p = MagicMock()
+                p.stdout = io.BytesIO(b"")
+                p.stderr = io.BytesIO(b"")
+                p.wait.side_effect = [subprocess.TimeoutExpired(cmd=["mail2mail.py"], timeout=1), 0]
+                return p
+
+            with patch("mail2mcp.subprocess.Popen", side_effect=_make_timeout_popen):
                 with self.assertRaises(RuntimeError) as ctx_conv:
                     mail2mcp.run_convert(src, out_dir, target_format="eml")
                 self.assertIn("timed out", str(ctx_conv.exception))
@@ -491,12 +510,16 @@ class TestMail2Mcp(unittest.TestCase):
                     mail2mcp.run_split(src, out_dir, target_format="eml")
                 self.assertIn("timed out", str(ctx_split.exception))
 
-            # Oversized stdout is truncated to bounded limit
-            huge_proc = MagicMock(returncode=0, stdout="X" * (mail2mcp.MAX_SUBPROCESS_OUTPUT_BYTES + 1024), stderr="")
-            with patch("mail2mcp.subprocess.run", return_value=huge_proc) as mock_run:
+            # Oversized stdout is truncated while streaming without unbounded buffering
+            huge_proc = MagicMock()
+            huge_proc.stdout = io.BytesIO(b"X" * (mail2mcp.MAX_SUBPROCESS_OUTPUT_BYTES + 1024))
+            huge_proc.stderr = io.BytesIO(b"")
+            huge_proc.returncode = 0
+            huge_proc.wait.return_value = 0
+            with patch("mail2mcp.subprocess.Popen", return_value=huge_proc):
                 res = mail2mcp.run_convert(src, out_dir, target_format="eml")
                 self.assertIn("...[truncated]", res["cli_output"])
-                self.assertEqual(mock_run.call_args.kwargs.get("timeout"), mail2mcp.SUBPROCESS_TIMEOUT_SEC)
+                self.assertEqual(huge_proc.wait.call_args.kwargs.get("timeout"), mail2mcp.SUBPROCESS_TIMEOUT_SEC)
 
     def test_dry_run_only_policy_and_cli_flag_parity(self):
         # DryRunOnly allows dry_run=True preview but blocks live writes even with confirm_destructive=True
@@ -1406,6 +1429,50 @@ class TestMail2Mcp(unittest.TestCase):
                 dry_run_only=True,
             )
             self.assertEqual(latest_rb["result"]["structuredContent"]["status"], "dry_run")
+
+    def test_mcp_bounded_subprocess_concurrency_cap_and_recursion_error_resilience(self):
+        # 1. Streaming bounded subprocess capture truncates oversized output without unbounded buffering
+        out = mail2mcp._run_cli_subprocess(
+            [sys.executable, "-c", "import sys; sys.stdout.write('A' * 350000)"],
+            "bounded_test",
+        )
+        self.assertTrue(out.endswith("...[truncated]"))
+        self.assertLessEqual(len(out), mail2mcp.MAX_SUBPROCESS_OUTPUT_BYTES + 32)
+
+        # 2. concurrency > 64 rejected by MCP schema (-32602)
+        bad_conc = mail2mcp.handle_jsonrpc(
+            {
+                "jsonrpc": "2.0",
+                "id": 920,
+                "method": "tools/call",
+                "params": {
+                    "name": "mail2mail_batch",
+                    "arguments": {"manifest_path": "batch.json", "concurrency": 10000, "dry_run": True},
+                },
+            },
+            dry_run_only=True,
+        )
+        self.assertEqual(bad_conc["error"]["code"], -32602)
+
+        # 3. RecursionError in json.loads does not crash run_stdio_server (-32700)
+        fake_in = io.StringIO("{}\n")
+        fake_out = io.StringIO()
+        with patch.object(sys, "stdin", fake_in), patch.object(sys, "stdout", fake_out), patch(
+            "mail2mcp.json.loads", side_effect=RecursionError("max recursion depth exceeded")
+        ):
+            mail2mcp.run_stdio_server()
+        err_obj = json.loads(fake_out.getvalue().strip())
+        self.assertEqual(err_obj["error"]["code"], -32700)
+
+        # 4. Deeply nested schema validation RecursionError returns -32602 instead of crashing
+        with patch("mail2mcp._validate_against_schema", side_effect=RecursionError("deep")):
+            rec_resp = mail2mcp.handle_jsonrpc({
+                "jsonrpc": "2.0",
+                "id": 921,
+                "method": "tools/call",
+                "params": {"name": "mail2mail_audit", "arguments": {"path": self.sample_mbox}},
+            })
+        self.assertEqual(rec_resp["error"]["code"], -32602)
 
 
 if __name__ == "__main__":

@@ -1,3 +1,4 @@
+import dns from 'node:dns/promises';
 import net from 'node:net';
 
 export const DEFAULT_JMAP_SESSION_URL = 'https://api.fastmail.com/jmap/session';
@@ -42,8 +43,12 @@ function stripIpv6Brackets(hostname: string): string {
   return hostname;
 }
 
+function normalizeHostname(rawHostname: string): string {
+  return stripIpv6Brackets(rawHostname.trim().toLowerCase()).replace(/\.+$/, '');
+}
+
 export function isLoopbackHostname(rawHostname: string): boolean {
-  const host = stripIpv6Brackets(rawHostname.toLowerCase());
+  const host = normalizeHostname(rawHostname);
   if (host === 'localhost' || host === '::1') {
     return true;
   }
@@ -186,7 +191,7 @@ export function validateUpstreamJmapUrl(
     return { ok: false, error: 'Only HTTPS JMAP endpoints are permitted.' };
   }
 
-  const host = stripIpv6Brackets(parsed.hostname.toLowerCase());
+  const host = normalizeHostname(parsed.hostname);
   if (!host) {
     return { ok: false, error: 'JMAP URL is missing a valid hostname.' };
   }
@@ -241,6 +246,65 @@ export function validateUpstreamJmapUrl(
   return { ok: true, url: parsed };
 }
 
+export type DnsLookupFn = (host: string) => Promise<Array<{ address: string; family: number }>>;
+
+export async function resolveAndValidateUpstreamJmapUrl(
+  rawUrl: string,
+  options: UrlValidationOptions & { lookup?: DnsLookupFn } = {}
+): Promise<UrlValidationResult> {
+  const lexical = validateUpstreamJmapUrl(rawUrl, options);
+  if (!lexical.ok) {
+    return lexical;
+  }
+  const host = normalizeHostname(lexical.url.hostname);
+  if (isLoopbackHostname(host) && options.allowLoopbackHttp) {
+    return lexical;
+  }
+  if (net.isIP(host) !== 0) {
+    return lexical;
+  }
+  const lookupFn: DnsLookupFn =
+    options.lookup ?? ((h: string) => dns.lookup(h, { all: true, verbatim: true }));
+  let records: Array<{ address: string; family: number }>;
+  try {
+    records = await lookupFn(host);
+  } catch {
+    return {
+      ok: false,
+      error: 'Unable to resolve upstream JMAP hostname.',
+    };
+  }
+  if (!records || records.length === 0) {
+    return {
+      ok: false,
+      error: 'Upstream JMAP hostname resolved to zero addresses.',
+    };
+  }
+  for (const rec of records) {
+    const addr = stripIpv6Brackets(rec.address.trim().toLowerCase());
+    const ipType = net.isIP(addr);
+    if (ipType === 4 && isBlockedIpv4(addr)) {
+      return {
+        ok: false,
+        error: 'Refusing to forward JMAP Bearer token to hostname resolving to private, loopback, or link-local IPv4.',
+      };
+    }
+    if (ipType === 6 && isBlockedIpv6(addr)) {
+      return {
+        ok: false,
+        error: 'Refusing to forward JMAP Bearer token to hostname resolving to private, loopback, or link-local IPv6.',
+      };
+    }
+    if (ipType === 0) {
+      return {
+        ok: false,
+        error: 'Upstream JMAP hostname resolved to an unrecognized address.',
+      };
+    }
+  }
+  return lexical;
+}
+
 function effectivePort(url: URL): string {
   if (url.port) return url.port;
   return url.protocol === 'https:' ? '443' : '80';
@@ -264,7 +328,7 @@ export function validateSameOriginJmapUrl(
   const t = targetCheck.url;
   if (
     s.protocol.toLowerCase() !== t.protocol.toLowerCase() ||
-    s.hostname.toLowerCase() !== t.hostname.toLowerCase() ||
+    normalizeHostname(s.hostname) !== normalizeHostname(t.hostname) ||
     effectivePort(s) !== effectivePort(t)
   ) {
     return {
@@ -277,8 +341,8 @@ export function validateSameOriginJmapUrl(
 
 export function redactSensitiveText(text: string, extraSecrets: string[] = []): string {
   let out = text;
-  // Redact Authorization Bearer values
-  out = out.replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer <REDACTED>');
+  // Redact Authorization Bearer values (any non-whitespace token characters)
+  out = out.replace(/Bearer\s+\S+/gi, 'Bearer <REDACTED>');
   // Redact sensitive URL query parameters
   out = out.replace(/([?&])([A-Za-z0-9_.-]+)=([^&#\s]+)/g, (match, prefix: string, key: string) => {
     if (SENSITIVE_QUERY_KEYS.has(key.toLowerCase())) {
@@ -287,7 +351,7 @@ export function redactSensitiveText(text: string, extraSecrets: string[] = []): 
     return match;
   });
   for (const secret of extraSecrets) {
-    if (secret && secret.length >= 4) {
+    if (secret) {
       out = out.split(secret).join('<REDACTED>');
     }
   }
