@@ -70,25 +70,91 @@ function isBlockedIpv4(ip: string): boolean {
   return false;
 }
 
+function parseIpv6Bytes(rawIp: string): Uint8Array | null {
+  const ip = rawIp.trim().toLowerCase().split('%')[0] ?? '';
+  if (!ip) return null;
+
+  // Handle optional embedded IPv4 suffix (e.g. ::ffff:127.0.0.1)
+  let normalized = ip;
+  const lastColon = ip.lastIndexOf(':');
+  if (lastColon !== -1 && ip.slice(lastColon + 1).includes('.')) {
+    const v4Part = ip.slice(lastColon + 1);
+    if (net.isIPv4(v4Part) === false) return null;
+    const octets = v4Part.split('.').map((p) => Number.parseInt(p, 10));
+    if (octets.length !== 4 || octets.some((o) => Number.isNaN(o) || o < 0 || o > 255)) return null;
+    const hi = ((octets[0]! << 8) | octets[1]!).toString(16);
+    const lo = ((octets[2]! << 8) | octets[3]!).toString(16);
+    normalized = `${ip.slice(0, lastColon)}:${hi}:${lo}`;
+  }
+
+  const halves = normalized.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const missing = halves.length === 2 ? 8 - (left.length + right.length) : 0;
+  if (halves.length === 1 && left.length !== 8) return null;
+  if (missing < 0) return null;
+
+  const groups = [...left, ...Array<string>(missing).fill('0'), ...right];
+  if (groups.length !== 8) return null;
+
+  const out = new Uint8Array(16);
+  for (let i = 0; i < 8; i++) {
+    const g = groups[i]!;
+    if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
+    const val = Number.parseInt(g, 16);
+    out[i * 2] = (val >> 8) & 0xff;
+    out[i * 2 + 1] = val & 0xff;
+  }
+  return out;
+}
+
+function ipv4FromTail(bytes: Uint8Array): string {
+  return `${bytes[12]}.${bytes[13]}.${bytes[14]}.${bytes[15]}`;
+}
+
 function isBlockedIpv6(rawIp: string): boolean {
-  const ip = rawIp.toLowerCase();
-  if (ip === '::' || ip === '::1') return true;
-  if (ip.startsWith('::ffff:')) {
-    const mapped = ip.slice('::ffff:'.length);
-    if (net.isIPv4(mapped)) {
-      return isBlockedIpv4(mapped);
+  const bytes = parseIpv6Bytes(rawIp);
+  if (!bytes) return true; // fail closed on unparseable IPv6 literals
+
+  const isZeroPrefix = (len: number) => {
+    for (let i = 0; i < len; i++) {
+      if (bytes[i] !== 0) return false;
+    }
+    return true;
+  };
+
+  // :: (unspecified) and ::1 (loopback)
+  if (isZeroPrefix(15) && (bytes[15] === 0 || bytes[15] === 1)) return true;
+  // ::ffff:0:0/96 (IPv4-mapped IPv6, both dotted-quad and WHATWG hex normalized form)
+  if (isZeroPrefix(10) && bytes[10] === 0xff && bytes[11] === 0xff) {
+    return isBlockedIpv4(ipv4FromTail(bytes));
+  }
+  // ::ffff:0:0:0/96 (RFC 2765 IPv4-translated)
+  if (isZeroPrefix(8) && bytes[8] === 0xff && bytes[9] === 0xff && bytes[10] === 0 && bytes[11] === 0) {
+    return isBlockedIpv4(ipv4FromTail(bytes));
+  }
+  // ::/96 (deprecated IPv4-compatible)
+  if (isZeroPrefix(12)) {
+    return isBlockedIpv4(ipv4FromTail(bytes));
+  }
+  // 64:ff9b::/96 (RFC 6052 NAT64 well-known prefix) and 64:ff9b:1::/48 (RFC 8215 local-use NAT64)
+  if (bytes[0] === 0x00 && bytes[1] === 0x64 && bytes[2] === 0xff && bytes[3] === 0x9b) {
+    if (bytes[4] === 0 && bytes[5] === 1) return true;
+    if (bytes[4] === 0 && bytes[5] === 0 && bytes[6] === 0 && bytes[7] === 0 && bytes[8] === 0 && bytes[9] === 0 && bytes[10] === 0 && bytes[11] === 0) {
+      return isBlockedIpv4(ipv4FromTail(bytes));
     }
   }
-  const firstSegment = ip.split(':')[0] || '0';
-  const firstVal = Number.parseInt(firstSegment, 16);
-  if (!Number.isNaN(firstVal)) {
-    // fc00::/7 (unique local)
-    if ((firstVal & 0xfe00) === 0xfc00) return true;
-    // fe80::/10 (link-local)
-    if ((firstVal & 0xffc0) === 0xfe80) return true;
-    // ff00::/8 (multicast)
-    if ((firstVal & 0xff00) === 0xff00) return true;
+  // 100::/64 (RFC 6666 discard-only)
+  if (bytes[0] === 0x01 && bytes[1] === 0x00 && bytes[2] === 0 && bytes[3] === 0 && bytes[4] === 0 && bytes[5] === 0 && bytes[6] === 0 && bytes[7] === 0) {
+    return true;
   }
+  // fc00::/7 (unique local)
+  if ((bytes[0]! & 0xfe) === 0xfc) return true;
+  // fe80::/10 (link-local)
+  if (bytes[0] === 0xfe && (bytes[1]! & 0xc0) === 0x80) return true;
+  // ff00::/8 (multicast)
+  if (bytes[0] === 0xff) return true;
   return false;
 }
 

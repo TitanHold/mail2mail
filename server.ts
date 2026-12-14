@@ -543,6 +543,36 @@ async function resolveSafeTelemetryWriteTarget(
 }
 
 async function readBoundedResponseText(res: globalThis.Response, maxBytes: number): Promise<string> {
+  const contentLen = res.headers?.get?.('content-length');
+  if (contentLen) {
+    const parsedLen = Number.parseInt(contentLen, 10);
+    if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+      await res.body?.cancel?.();
+      throw new Error(`Upstream JMAP response exceeded ${maxBytes} byte safety limit.`);
+    }
+  }
+  if (res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          total += value.byteLength;
+          if (total > maxBytes) {
+            await reader.cancel();
+            throw new Error(`Upstream JMAP response exceeded ${maxBytes} byte safety limit.`);
+          }
+          chunks.push(value);
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return Buffer.concat(chunks, total).toString('utf-8');
+  }
   const buf = Buffer.from(await res.arrayBuffer());
   if (buf.byteLength > maxBytes) {
     throw new Error(`Upstream JMAP response exceeded ${maxBytes} byte safety limit.`);
