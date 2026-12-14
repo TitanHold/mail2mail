@@ -1201,7 +1201,7 @@ class _Ole2Reader:
             chunk = dir_bytes[pos : pos + 128]
             if len(chunk) < 128:
                 break
-            name_len = struct.unpack_from("<H", chunk, 64)[0]
+            name_len = min(struct.unpack_from("<H", chunk, 64)[0], 64)
             obj_type = chunk[66]
             if obj_type == 0 or name_len < 2:
                 self.entries.append({"name": "", "type": 0, "left": -1, "right": -1, "child": -1, "start": 0, "size": 0})
@@ -1222,13 +1222,20 @@ class _Ole2Reader:
                 "size": size,
             })
 
+        self.MAX_OLE2_STREAM_BYTES = 64 * 1024 * 1024
+        self.MAX_OLE2_TOTAL_BYTES = 128 * 1024 * 1024
+        self.MAX_OLE2_DIR_ENTRIES = 65_536
+        self._total_bytes_read = 0
+
         self.minifat: List[int] = []
         if self.first_minifat_sector < self.ENDOFCHAIN and self.num_minifat_sectors > 0:
-            mf_bytes = self._read_sector_chain(self.first_minifat_sector, self.num_minifat_sectors * self.sector_size)
+            mf_limit = min(self.num_minifat_sectors * self.sector_size, self.MAX_OLE2_STREAM_BYTES)
+            mf_bytes = self._read_sector_chain(self.first_minifat_sector, mf_limit)
             self.minifat = list(struct.unpack_from(f"<{len(mf_bytes) // 4}I", mf_bytes, 0))
 
         if self.entries and self.entries[0]["type"] == 5:
-            self.mini_stream = self._read_sector_chain(self.entries[0]["start"], self.entries[0]["size"])
+            mini_limit = min(self.entries[0]["size"], self.MAX_OLE2_STREAM_BYTES)
+            self.mini_stream = self._read_sector_chain(self.entries[0]["start"], mini_limit)
         else:
             self.mini_stream = b""
 
@@ -1239,56 +1246,81 @@ class _Ole2Reader:
     def _walk_tree(self, sid: int, prefix: str, visited: Optional[Set[int]] = None):
         if visited is None:
             visited = set()
-        if sid < 0 or sid >= len(self.entries) or sid in visited:
-            return
-        visited.add(sid)
-        ent = self.entries[sid]
-        self._walk_tree(ent["left"], prefix, visited)
-        full_name = f"{prefix}/{ent['name']}" if prefix else ent["name"]
-        if ent["type"] == 2:
-            self.streams[full_name] = ent
-        elif ent["type"] == 1:
-            self._walk_tree(ent["child"], full_name, visited)
-        self._walk_tree(ent["right"], prefix, visited)
+        stack: List[Tuple[int, str]] = [(sid, prefix)]
+        while stack and len(visited) < self.MAX_OLE2_DIR_ENTRIES:
+            cur_sid, cur_prefix = stack.pop()
+            if cur_sid < 0 or cur_sid >= len(self.entries) or cur_sid in visited:
+                continue
+            visited.add(cur_sid)
+            ent = self.entries[cur_sid]
+            full_name = f"{cur_prefix}/{ent['name']}" if cur_prefix else ent["name"]
+            if ent["type"] == 2:
+                self.streams[full_name] = ent
+            # Push right, child, left so pop order matches left -> self/child -> right
+            if ent["right"] >= 0:
+                stack.append((ent["right"], cur_prefix))
+            if ent["type"] == 1 and ent["child"] >= 0:
+                stack.append((ent["child"], full_name))
+            if ent["left"] >= 0:
+                stack.append((ent["left"], cur_prefix))
 
     def _read_sector_chain(self, start_sec: int, max_size: Optional[int] = None) -> bytes:
+        stream_cap = getattr(self, "MAX_OLE2_STREAM_BYTES", 64 * 1024 * 1024)
+        total_cap = getattr(self, "MAX_OLE2_TOTAL_BYTES", 128 * 1024 * 1024)
+        remaining = max(0, total_cap - getattr(self, "_total_bytes_read", 0))
+        effective_cap = min(stream_cap, remaining) if max_size is None else min(max_size, stream_cap, remaining)
+        if effective_cap <= 0:
+            return b""
         out = bytearray()
         curr = start_sec
         seen: Set[int] = set()
         while curr < self.ENDOFCHAIN and curr not in seen:
             seen.add(curr)
             off = (curr + 1) * self.sector_size
+            if off >= len(self.data):
+                break
             if off + self.sector_size > len(self.data):
                 out.extend(self.data[off:])
                 break
             out.extend(self.data[off : off + self.sector_size])
-            if max_size is not None and len(out) >= max_size:
-                return bytes(out[:max_size])
+            if len(out) >= effective_cap:
+                result = bytes(out[:effective_cap])
+                self._total_bytes_read = getattr(self, "_total_bytes_read", 0) + len(result)
+                return result
             if curr < len(self.fat):
                 curr = self.fat[curr]
             else:
                 break
-        return bytes(out[:max_size] if max_size is not None else out)
+        result = bytes(out[:effective_cap])
+        self._total_bytes_read = getattr(self, "_total_bytes_read", 0) + len(result)
+        return result
 
     def read_stream(self, path: str) -> bytes:
         ent = self.streams.get(path)
         if not ent or ent["size"] == 0:
             return b""
-        size = ent["size"]
+        remaining = max(0, self.MAX_OLE2_TOTAL_BYTES - self._total_bytes_read)
+        size = min(ent["size"], self.MAX_OLE2_STREAM_BYTES, remaining)
+        if size <= 0:
+            return b""
         start = ent["start"]
-        if size < self.mini_cutoff and self.mini_stream:
+        if ent["size"] < self.mini_cutoff and self.mini_stream:
             out = bytearray()
             curr = start
             seen: Set[int] = set()
             while curr < self.ENDOFCHAIN and curr not in seen and len(out) < size:
                 seen.add(curr)
                 off = curr * self.mini_sector_size
+                if off >= len(self.mini_stream):
+                    break
                 out.extend(self.mini_stream[off : off + self.mini_sector_size])
                 if curr < len(self.minifat):
                     curr = self.minifat[curr]
                 else:
                     break
-            return bytes(out[:size])
+            result = bytes(out[:size])
+            self._total_bytes_read += len(result)
+            return result
         return self._read_sector_chain(start, size)
 
 
