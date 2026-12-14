@@ -24,3 +24,9 @@ tools:
     description: "Forensic audit: computes cryptographic SHA-256 item hashes, Bates numbering, and CSV manifest."
   - name: mail2mail_split
     description: "Split large mailbox into volume chunks by size or year while preserving folder hierarchies."
+  - name: mail2mail_validate
+    description: "Validate generated mailbox files against format specifications (MBOX, EML, PST, MSG, OLM, Maildir, EMLX, JMAP, MMDF, Babyl, MH) and optionally reconcile against the original source."
+  - name: mail2mail_batch
+    description: "Execute a JSON batch manifest containing queued mailbox conversion jobs with dependency ordering, concurrency, checkpointing, and optional validation."
+  - name: mail2mail_export_csv
+    description: "Export structured JMAP telemetry JSONL logs or batch conversion queue JSON reports to spreadsheet-safe CSV files."
