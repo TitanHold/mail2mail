@@ -315,6 +315,17 @@ class TestMailValidate(unittest.TestCase):
             self.assertFalse(rep_xxe["valid"])
             self.assertTrue(any(i["code"] == "OLM_PROHIBITED_XML_DECL" for i in rep_xxe["issues"]))
 
+            # Oversized OLM XML member must trip ARCHIVE_SIZE_LIMIT without unbounded read
+            from unittest import mock
+
+            big_olm = os.path.join(tmpdir, "big.olm")
+            with zipfile.ZipFile(big_olm, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("com.microsoft.__Messages/message_00001.xml", "<email>" + ("A" * 4096) + "</email>")
+            with mock.patch.object(mail_validate, "MAX_ARCHIVE_ENTRY_BYTES", 512):
+                rep_big = mail_validate.validate_mailbox(big_olm, expected_format="olm")
+            self.assertFalse(rep_big["valid"])
+            self.assertTrue(any(i["code"] == "ARCHIVE_SIZE_LIMIT" for i in rep_big["issues"]))
+
     def test_emlx_validation_valid_and_truncated(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             msg_bytes = _make_sample_eml(subject="Apple Mail EMLX Valid")

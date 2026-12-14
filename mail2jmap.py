@@ -138,12 +138,25 @@ def _validate_session_api_url(session_url: str, api_url: str) -> None:
     port_ok = (
         sess_port == api_port
         if sess_scheme == api_scheme
-        else (sess_port == api_port or (sess_scheme == "http" and api_scheme == "https" and sess_port == 80 and api_port == 443))
+        else (
+            sess_port == api_port
+            or (
+                _is_loopback_host(api_host)
+                and sess_scheme == "http"
+                and api_scheme == "https"
+                and sess_port == 80
+                and api_port == 443
+            )
+        )
     )
     if not port_ok:
         raise JmapError(
             f"Refusing cross-origin JMAP apiUrl port {api_port} (expected session port {sess_port})."
         )
+
+    decoded_path = urllib.parse.unquote(api_parsed.path or "")
+    if ".." in decoded_path.replace("\\", "/").split("/"):
+        raise JmapError(f"Refusing JMAP URL with path traversal segment ('..'): {api_url}")
 
 
 def _safe_output_path(output: str) -> str:
@@ -364,10 +377,19 @@ class JmapSession:
 
             discovered_api_url = data.get("apiUrl", "")
             _validate_session_api_url(self.session_url, discovered_api_url)
+            discovered_download_url = data.get("downloadUrl", "")
+            if discovered_download_url:
+                probe_download_url = (
+                    discovered_download_url.replace("{accountId}", "a")
+                    .replace("{blobId}", "b")
+                    .replace("{name}", "c")
+                    .replace("{type}", "application%2Foctet-stream")
+                )
+                _validate_session_api_url(self.session_url, probe_download_url)
 
             self.raw_session = data
             self.api_url = discovered_api_url
-            self.download_url = data.get("downloadUrl", "")
+            self.download_url = discovered_download_url
             self.upload_url = data.get("uploadUrl", "")
             self.capabilities = data.get("capabilities", {})
             self.accounts = data.get("accounts", {})

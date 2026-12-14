@@ -65,6 +65,12 @@ class TestCsvSanitization(unittest.TestCase):
         self.assertEqual(sanitize_csv_cell("@SUM(1,2)"), "'@SUM(1,2)")
         self.assertEqual(sanitize_csv_cell("\t=1+1"), "'\t=1+1")
         self.assertEqual(sanitize_csv_cell(" =HYPERLINK(\"http://evil\")"), "' =HYPERLINK(\"http://evil\")")
+        self.assertEqual(sanitize_csv_cell("\n=1+1"), "'\n=1+1")
+        self.assertEqual(sanitize_csv_cell("\v+1+1"), "'\v+1+1")
+        self.assertEqual(sanitize_csv_cell("\f@SUM(1,2)"), "'\f@SUM(1,2)")
+        self.assertEqual(sanitize_csv_cell("\ufeff=CMD()"), "'\ufeff=CMD()")
+        self.assertEqual(sanitize_csv_cell("\uff1d1+1"), "'\uff1d1+1")
+        self.assertEqual(sanitize_csv_cell("\nhello"), "\nhello")
         # Plain negative numbers remain untouched
         self.assertEqual(sanitize_csv_cell("-42"), "-42")
         self.assertEqual(sanitize_csv_cell("-3.14"), "-3.14")

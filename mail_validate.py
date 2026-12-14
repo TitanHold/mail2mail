@@ -826,7 +826,12 @@ def _validate_olm_file(
 
             xml_errors = 0
             for member in xml_members:
-                xml_bytes = zf.read(member)
+                with zf.open(member, "r") as mf:
+                    xml_bytes = mf.read(MAX_ARCHIVE_ENTRY_BYTES + 1)
+                if len(xml_bytes) > MAX_ARCHIVE_ENTRY_BYTES:
+                    raise ArchiveSizeLimitError(
+                        f"OLM XML member '{member}' exceeds safety limit ({MAX_ARCHIVE_ENTRY_BYTES} bytes)."
+                    )
                 if _xml_has_prohibited_declarations(xml_bytes):
                     xml_errors += 1
                     collector.add_error("OLM_PROHIBITED_XML_DECL", "Prohibited DTD/ENTITY declaration in OLM XML.", f"{path}!{member}")
@@ -916,8 +921,17 @@ def _validate_jmap_file(
     """Validate a JMAP RFC 8620/8621 JSON export file."""
     lp = win_long_path(path)
     try:
-        with open(lp, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        with open(lp, "rb") as f:
+            raw_json = f.read(MAX_ARCHIVE_ENTRY_BYTES + 1)
+        if len(raw_json) > MAX_ARCHIVE_ENTRY_BYTES:
+            collector.add_error(
+                "JMAP_TOO_LARGE",
+                f"JMAP JSON file exceeds safety size limit ({MAX_ARCHIVE_ENTRY_BYTES} bytes).",
+                path,
+            )
+            collector.add_check("jmap_json_schema", False, "Payload exceeds safety size limit")
+            return 0, 0
+        data = json.loads(raw_json.decode("utf-8"))
     except Exception as exc:
         collector.add_error("JMAP_INVALID_JSON", f"Invalid JSON payload: {exc}", path)
         collector.add_check("jmap_json_schema", False, str(exc))
@@ -1122,7 +1136,14 @@ def _validate_maildir(
                         break
                 total_msgs += 1
                 with open(fpath, "rb") as f:
-                    raw = f.read()
+                    raw = f.read(MAX_ARCHIVE_ENTRY_BYTES + 1)
+                if len(raw) > MAX_ARCHIVE_ENTRY_BYTES:
+                    collector.add_error(
+                        "MAILDIR_MSG_TOO_LARGE",
+                        f"Maildir message exceeds safety size limit ({MAX_ARCHIVE_ENTRY_BYTES} bytes).",
+                        fpath,
+                    )
+                    continue
                 if validate_rfc5322_message(raw, fpath, collector, strict=strict):
                     valid_msgs += 1
                 if progress is not None:
@@ -1161,7 +1182,14 @@ def _validate_directory_tree(
         for fpath in eml_files:
             total_msgs += 1
             with open(fpath, "rb") as f:
-                raw = f.read()
+                raw = f.read(MAX_ARCHIVE_ENTRY_BYTES + 1)
+            if len(raw) > MAX_ARCHIVE_ENTRY_BYTES:
+                collector.add_error(
+                    "EML_TOO_LARGE",
+                    f".eml message exceeds safety size limit ({MAX_ARCHIVE_ENTRY_BYTES} bytes).",
+                    fpath,
+                )
+                continue
             if validate_rfc5322_message(raw, fpath, collector, strict=strict):
                 valid_msgs += 1
             if progress is not None:
@@ -1230,7 +1258,14 @@ def _validate_directory_tree(
                     fpath = os.path.join(root, fn)
                     total_msgs += 1
                     with open(fpath, "rb") as f:
-                        raw = f.read()
+                        raw = f.read(MAX_ARCHIVE_ENTRY_BYTES + 1)
+                    if len(raw) > MAX_ARCHIVE_ENTRY_BYTES:
+                        collector.add_error(
+                            "MH_MSG_TOO_LARGE",
+                            f"MH message exceeds safety size limit ({MAX_ARCHIVE_ENTRY_BYTES} bytes).",
+                            fpath,
+                        )
+                        continue
                     if validate_rfc5322_message(raw, fpath, collector, strict=strict):
                         valid_msgs += 1
                     if progress is not None:

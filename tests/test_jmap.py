@@ -424,6 +424,19 @@ class TestJmapRFCCompliance(unittest.TestCase):
             )
         self.assertIn("port", str(ctx3.exception).lower())
 
+        with self.assertRaises(mail2jmap.JmapError) as ctx4:
+            mail2jmap._validate_session_api_url(
+                "https://api.fastmail.com/jmap/session",
+                "https://api.fastmail.com/jmap/../../internal/secret",
+            )
+        self.assertIn("traversal", str(ctx4.exception).lower())
+
+        with self.assertRaises(mail2jmap.JmapError):
+            mail2jmap._validate_session_api_url(
+                "https://api.fastmail.com/jmap/session",
+                "https://api.fastmail.com/jmap/%2e%2e/internal",
+            )
+
         # Same-origin valid
         mail2jmap._validate_session_api_url(
             "https://api.fastmail.com/jmap/session",
