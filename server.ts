@@ -1,5 +1,5 @@
+import { constants as fsConstants, type Dirent } from 'node:fs';
 import fs from 'node:fs/promises';
-import type { Dirent } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
@@ -11,10 +11,10 @@ import {
 import {
   DEFAULT_JMAP_SESSION_URL,
   redactSensitiveText,
+  resolveAndValidateUpstreamJmapUrl,
   sanitizeTelemetryEvent,
   validateJmapMethodCalls,
   validateSameOriginJmapUrl,
-  validateUpstreamJmapUrl,
 } from './serverJmapSecurity';
 
 const PORT = Number(process.env.PORT ?? 3000);
@@ -668,6 +668,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
 
   const app = express();
   app.disable('x-powered-by');
+  const telemetryWriteLocks = new Map<string, Promise<void>>();
   app.use((req: Request, res: Response, next) => {
     const hostname = hostnameFromHostHeader(req.headers.host);
     if (!hostname || !allowedHostnames.has(hostname)) {
@@ -788,16 +789,23 @@ export function createApp(options: CreateAppOptions = {}): Express {
     const payloadText = `${sanitizedLines.join('\n')}\n`;
     const payloadBytes = Buffer.byteLength(payloadText, 'utf-8');
 
+    const prevLock = telemetryWriteLocks.get(safeTarget.realPath) ?? Promise.resolve();
+    let releaseLock!: () => void;
+    const nextLock = new Promise<void>((r) => {
+      releaseLock = r;
+    });
+    const chained = prevLock.then(() => nextLock);
+    telemetryWriteLocks.set(safeTarget.realPath, chained);
+
     try {
+      await prevLock;
       await fs.mkdir(path.dirname(safeTarget.realPath), { recursive: true });
-      let currentSize = 0;
       try {
-        const stat = await fs.lstat(safeTarget.realPath);
-        if (stat.isSymbolicLink() || !stat.isFile()) {
+        const preStat = await fs.lstat(safeTarget.realPath);
+        if (preStat.isSymbolicLink() || !preStat.isFile()) {
           res.status(403).json({ error: 'Telemetry target cannot be a symbolic link or directory.' });
           return;
         }
-        currentSize = stat.size;
       } catch (err) {
         const code = (err as NodeJS.ErrnoException | undefined)?.code;
         if (code !== 'ENOENT') {
@@ -806,18 +814,47 @@ export function createApp(options: CreateAppOptions = {}): Express {
         }
       }
 
-      if (currentSize + payloadBytes > maxLogBytes) {
-        res.status(413).json({ error: 'Appending events would exceed the workspace log size ceiling.' });
-        return;
+      const openFlags =
+        fsConstants.O_WRONLY |
+        fsConstants.O_CREAT |
+        fsConstants.O_APPEND |
+        (fsConstants.O_NOFOLLOW ?? 0);
+      let handle: fs.FileHandle | null = null;
+      try {
+        handle = await fs.open(safeTarget.realPath, openFlags, 0o600);
+        const stat = await handle.stat();
+        if (!stat.isFile()) {
+          res.status(403).json({ error: 'Telemetry target cannot be a symbolic link or directory.' });
+          return;
+        }
+        if (stat.size + payloadBytes > maxLogBytes) {
+          res.status(413).json({ error: 'Appending events would exceed the workspace log size ceiling.' });
+          return;
+        }
+        await handle.write(payloadText, null, 'utf-8');
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | undefined)?.code;
+        if (code === 'ELOOP') {
+          res.status(403).json({ error: 'Telemetry target cannot be a symbolic link or directory.' });
+          return;
+        }
+        throw err;
+      } finally {
+        if (handle) {
+          await handle.close();
+        }
       }
-
-      await fs.appendFile(safeTarget.realPath, payloadText, { encoding: 'utf-8', mode: 0o600 });
       res.status(201).json({
         accepted: sanitizedLines.length,
         file: safeTarget.relPath,
       });
     } catch {
       res.status(500).json({ error: 'Failed to persist telemetry events.' });
+    } finally {
+      releaseLock();
+      if (telemetryWriteLocks.get(safeTarget.realPath) === chained) {
+        telemetryWriteLocks.delete(safeTarget.realPath);
+      }
     }
   });
 
@@ -899,7 +936,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
       return;
     }
 
-    const checkedUrl = validateUpstreamJmapUrl(jmapSessionUrl, {
+    const checkedUrl = await resolveAndValidateUpstreamJmapUrl(jmapSessionUrl, {
       allowLoopbackHttp: allowLoopbackJmapHttp,
     });
     if (!checkedUrl.ok) {
@@ -983,6 +1020,13 @@ export function createApp(options: CreateAppOptions = {}): Express {
     });
     if (!targetCheck.ok) {
       res.status(400).json({ error: targetCheck.error });
+      return;
+    }
+    const resolvedTarget = await resolveAndValidateUpstreamJmapUrl(targetCheck.url.toString(), {
+      allowLoopbackHttp: allowLoopbackJmapHttp,
+    });
+    if (!resolvedTarget.ok) {
+      res.status(400).json({ error: resolvedTarget.error });
       return;
     }
 

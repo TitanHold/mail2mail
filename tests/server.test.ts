@@ -7,7 +7,13 @@ import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { createApp, type CreateAppOptions } from '../server';
 import { createBearerAuth } from '../serverAuth';
-import { isReadOnlyJmapMethod, validateJmapMethodCalls, validateUpstreamJmapUrl } from '../serverJmapSecurity';
+import {
+  isReadOnlyJmapMethod,
+  redactSensitiveText,
+  resolveAndValidateUpstreamJmapUrl,
+  validateJmapMethodCalls,
+  validateUpstreamJmapUrl,
+} from '../serverJmapSecurity';
 
 interface TestFixture {
   baseUrl: string;
@@ -418,6 +424,10 @@ test('Upstream JMAP URL validator blocks plaintext HTTP, private IPs, metadata h
     'https://[::ffff:0:127.0.0.1]/jmap/session',
     'https://[64:ff9b::127.0.0.1]/jmap/session',
     'https://[64:ff9b::169.254.169.254]/latest/meta-data',
+    'https://127.0.0.1./jmap/session',
+    'https://169.254.169.254./latest/meta-data',
+    'https://localhost./jmap/session',
+    'https://metadata.google.internal./computeMetadata/v1/',
     'https://metadata.google.internal/computeMetadata/v1/',
     'https://user:pass@api.fastmail.com/jmap/session',
     'file:///etc/passwd',
@@ -426,6 +436,29 @@ test('Upstream JMAP URL validator blocks plaintext HTTP, private IPs, metadata h
     assert.equal(validateUpstreamJmapUrl(url).ok, false, `Expected ${url} to be blocked`);
   }
   assert.equal(validateUpstreamJmapUrl('https://api.fastmail.com/jmap/session').ok, true);
+});
+
+test('DNS-resolved SSRF guard rejects hostnames resolving to private/loopback IPs and redactSensitiveText scrubs short & punctuated tokens', async () => {
+  const rebindV4 = await resolveAndValidateUpstreamJmapUrl('https://rebind.example.com/jmap/session', {
+    lookup: async () => [{ address: '169.254.169.254', family: 4 }],
+  });
+  assert.equal(rebindV4.ok, false);
+
+  const rebindV6 = await resolveAndValidateUpstreamJmapUrl('https://rebind6.example.com/jmap/session', {
+    lookup: async () => [{ address: '::ffff:127.0.0.1', family: 6 }],
+  });
+  assert.equal(rebindV6.ok, false);
+
+  const publicOk = await resolveAndValidateUpstreamJmapUrl('https://api.fastmail.com/jmap/session', {
+    lookup: async () => [{ address: '103.168.172.37', family: 4 }],
+  });
+  assert.equal(publicOk.ok, true);
+
+  assert.equal(
+    redactSensitiveText('Authorization: Bearer tok!@#secret?x=1', ['ab']),
+    'Authorization: Bearer <REDACTED>'
+  );
+  assert.equal(redactSensitiveText('err: ab leaked', ['ab']), 'err: <REDACTED> leaked');
 });
 
 test('JMAP API proxy injects server-side Bearer token, blocks cross-origin calls, and never leaks upstream token', async () => {

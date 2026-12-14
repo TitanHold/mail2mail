@@ -257,8 +257,8 @@ def normalize_and_validate_manifest(
         on_error = "continue"
 
     raw_conc = raw_manifest.get("concurrency", 1)
-    if not _is_strict_int(raw_conc) or raw_conc < 1:
-        errors.append(f"'concurrency' must be a positive integer >= 1, got {raw_conc!r}.")
+    if not _is_strict_int(raw_conc) or raw_conc < 1 or raw_conc > 64:
+        errors.append(f"'concurrency' must be an integer between 1 and 64, got {raw_conc!r}.")
         concurrency = 1
     else:
         concurrency = raw_conc
@@ -1193,8 +1193,8 @@ def run_batch(
 
     concurrency = plan["concurrency"]
     if concurrency_override is not None:
-        if not _is_strict_int(concurrency_override) or concurrency_override < 1:
-            raise ManifestValidationError(f"concurrency must be >= 1, got {concurrency_override!r}")
+        if not _is_strict_int(concurrency_override) or concurrency_override < 1 or concurrency_override > 64:
+            raise ManifestValidationError(f"concurrency must be between 1 and 64, got {concurrency_override!r}")
         concurrency = concurrency_override
 
     eff_checkpoint = checkpoint_path or plan["checkpoint"]

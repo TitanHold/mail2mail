@@ -62,21 +62,74 @@ def _bound_output(text: Optional[str], max_chars: int = MAX_SUBPROCESS_OUTPUT_BY
     return text[:max_chars] + "\n...[truncated]"
 
 
-def _run_cli_subprocess(cmd: List[str], op_name: str) -> str:
-    """Run a child mail2mail CLI command with a timeout and bounded stdout/stderr capture."""
+def _read_bounded_stream(stream, max_bytes: int, out_box: List[bytes], truncated_box: List[bool]) -> None:
+    """Drain a subprocess pipe in chunks while capping retained memory to max_bytes."""
+    buf = bytearray()
+    truncated = False
     try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            errors="replace",
-            timeout=SUBPROCESS_TIMEOUT_SEC,
-        )
+        while True:
+            chunk = stream.read(8192)
+            if not chunk:
+                break
+            if len(buf) < max_bytes:
+                remaining = max_bytes - len(buf)
+                if len(chunk) > remaining:
+                    buf.extend(chunk[:remaining])
+                    truncated = True
+                else:
+                    buf.extend(chunk)
+            else:
+                truncated = True
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+    out_box.append(bytes(buf))
+    truncated_box.append(truncated)
+
+
+def _run_cli_subprocess(cmd: List[str], op_name: str) -> str:
+    """Run a child mail2mail CLI command with a timeout and streaming bounded stdout/stderr capture."""
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    out_box: List[bytes] = []
+    out_trunc: List[bool] = []
+    err_box: List[bytes] = []
+    err_trunc: List[bool] = []
+    t_out = threading.Thread(
+        target=_read_bounded_stream,
+        args=(proc.stdout, MAX_SUBPROCESS_OUTPUT_BYTES, out_box, out_trunc),
+        daemon=True,
+    )
+    t_err = threading.Thread(
+        target=_read_bounded_stream,
+        args=(proc.stderr, MAX_SUBPROCESS_OUTPUT_BYTES, err_box, err_trunc),
+        daemon=True,
+    )
+    t_out.start()
+    t_err.start()
+    try:
+        proc.wait(timeout=SUBPROCESS_TIMEOUT_SEC)
     except subprocess.TimeoutExpired as exc:
+        proc.kill()
+        proc.wait()
+        t_out.join(timeout=5)
+        t_err.join(timeout=5)
         raise RuntimeError(f"{op_name} timed out after {SUBPROCESS_TIMEOUT_SEC}s") from exc
 
-    stdout = _bound_output(proc.stdout)
-    stderr = _bound_output(proc.stderr)
+    t_out.join(timeout=5)
+    t_err.join(timeout=5)
+    stdout = (out_box[0] if out_box else b"").decode("utf-8", errors="replace")
+    if out_trunc and out_trunc[0]:
+        stdout += "\n...[truncated]"
+    stderr = (err_box[0] if err_box else b"").decode("utf-8", errors="replace")
+    if err_trunc and err_trunc[0]:
+        stderr += "\n...[truncated]"
+
     if proc.returncode == mail_audit.EXIT_PARTIAL:
         # Finished, but some messages failed or were degraded: return the output with the warning.
         return (stdout.strip() + "\n\n[partial] " + (stderr.strip() or "Some messages failed or were degraded.")).strip()
@@ -607,7 +660,8 @@ def get_tools_manifest() -> List[Dict[str, Any]]:
                     "concurrency": {
                         "type": "integer",
                         "minimum": 1,
-                        "description": "Optional worker concurrency override for independent jobs",
+                        "maximum": 64,
+                        "description": "Optional worker concurrency override for independent jobs (1..64)",
                     },
                     "only_jobs": {
                         "type": "array",
@@ -1324,7 +1378,10 @@ def handle_jsonrpc(
 
         tool_def = next((t for t in get_tools_manifest() if t.get("name") == name), None)
         if tool_def is not None:
-            schema_err = _validate_against_schema(tool_def["inputSchema"], args)
+            try:
+                schema_err = _validate_against_schema(tool_def["inputSchema"], args)
+            except RecursionError:
+                schema_err = "arguments exceed maximum JSON nesting depth"
             if schema_err is not None:
                 return {
                     "jsonrpc": "2.0",
@@ -1729,15 +1786,27 @@ def run_stdio_server(allow_mutating: bool = False, dry_run_only: bool = False) -
             continue
         try:
             req = json.loads(trimmed)
-            resp = handle_jsonrpc(req, allow_mutating=allow_mutating, dry_run_only=dry_run_only)
-            if resp is not None:
-                sys.stdout.write(json.dumps(resp) + "\n")
-                sys.stdout.flush()
-        except json.JSONDecodeError as err:
+        except (json.JSONDecodeError, RecursionError, ValueError) as err:
             err_resp = {
                 "jsonrpc": "2.0",
                 "id": None,
                 "error": {"code": -32700, "message": f"Parse error: {err}"},
+            }
+            sys.stdout.write(json.dumps(err_resp) + "\n")
+            sys.stdout.flush()
+            continue
+
+        try:
+            resp = handle_jsonrpc(req, allow_mutating=allow_mutating, dry_run_only=dry_run_only)
+            if resp is not None:
+                sys.stdout.write(json.dumps(resp) + "\n")
+                sys.stdout.flush()
+        except Exception as err:
+            err_id = req.get("id") if isinstance(req, dict) else None
+            err_resp = {
+                "jsonrpc": "2.0",
+                "id": err_id,
+                "error": {"code": -32603, "message": f"Internal error: {err}"},
             }
             sys.stdout.write(json.dumps(err_resp) + "\n")
             sys.stdout.flush()

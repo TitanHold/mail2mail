@@ -64,8 +64,13 @@ class TestCallersTreatPartialAsSuccess(unittest.TestCase):
                                            stdout="summary text", stderr="1 failed")
 
     def test_mcp_returns_output_with_warning(self):
-        with mock.patch.object(mail2mcp.subprocess, "run", return_value=self._partial()):
-            out = mail2mcp._run_cli_subprocess(["mail2mail", "eml", "a", "b"], "convert")
+        child = [
+            sys.executable,
+            "-c",
+            "import sys; sys.stdout.write('summary text'); sys.stderr.write('1 failed'); "
+            f"sys.exit({mail_audit.EXIT_PARTIAL})",
+        ]
+        out = mail2mcp._run_cli_subprocess(child, "convert")
         self.assertIn("summary text", out)
         self.assertIn("[partial] 1 failed", out)
 
