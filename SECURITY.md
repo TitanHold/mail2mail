@@ -20,16 +20,27 @@
    - [`csv_safe_cell`](mail_audit.py) neutralizes spreadsheet formula-injection prefixes (`=`, `+`, `-`, `@`, `\t`, `\r`) when exporting CSV audit manifests while preserving lossless `--resume` round-tripping.
    - [`file_picker.py`](file_picker.py) sanitizes and single-quote-escapes dialog parameters passed to Windows PowerShell fallback pickers.
 
-## Supported Versions
+## Pre-Release Status
 
-| Version | Supported |
-| :--- | :--- |
-| `2.3.x` | :white_check_mark: |
-| `2.2.x` | :white_check_mark: |
-| `2.1.x` | :white_check_mark: |
-| `< 2.1.0` | :x: |
+`mail2mail` is currently in **Alpha** (under active development); security fixes land on `main`.
 
 ## Reporting a Vulnerability
 
-If you discover a security vulnerability (such as an archive extraction bypass or parser denial-of-service), please open a private security advisory on GitHub rather than posting a public issue containing exploit payloads:
-`https://github.com/TitanHold/mail2mail/security/advisories/new`
+Please **do not** report security vulnerabilities through public GitHub issues, discussions, or pull requests.
+
+1. **Primary Channel — GitHub Private Vulnerability Reporting:**  
+   Open the **Security** tab on [`TitanHold/mail2mail`](https://github.com/TitanHold/mail2mail/security/advisories/new) and select **Report a vulnerability** to submit a private advisory directly to maintainers.
+2. **Secondary Channel — Email:**  
+   If Private Vulnerability Reporting is unavailable, email **security@titanhold.ca** with:
+   - Affected repository name, commit SHA (64-character SHA-256) or release tag
+   - Clear description of the issue and potential impact
+   - Minimal steps or proof-of-concept to reproduce
+   - Any suggested remediation or patches
+3. **Direct Messaging:**  
+   Message **+1 (437) 332-1211** via **Telegram ([TitanHoldCA](https://t.me/TitanHoldCA))** or **Signal**.
+
+## Scope & Response Expectations
+
+- We aim to acknowledge vulnerability reports within **72 hours** and provide an initial assessment once reproduced.
+- Please allow reasonable time for investigation and remediation before public disclosure.
+- Security fixes are shipped alongside automated verification checks and SHA-256 provenance metadata.
