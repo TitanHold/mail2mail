@@ -2,7 +2,7 @@
 
 Microsoft Outlook's **Personal Storage Table (`.pst`)** and **Offline Storage Table (`.ost`)** formats are notoriously complex, proprietary database structures.
 
-`mail2rust` includes a pure native Rust implementation (`mail2rust-pst`) that builds valid Unicode PST files **without requiring Microsoft Outlook or Windows MAPI libraries**, enabling automated PST generation on **Linux, macOS, and Windows**.
+`mail2rust` includes a pure native Rust implementation (`mail2rust-pst`) that builds valid Unicode PST files **without requiring Microsoft Outlook or Windows MAPI libraries**, enabling automated PST generation on **Windows and Linux**.
 
 ---
 

@@ -2,7 +2,7 @@
 
 Both `mail2rust` and `mail2mail` implement pure, zero-dependency binary parsers and writers for Microsoft's **Compound File Binary Format ([MS-CFB])**, **Outlook Item Format ([MS-OXMSG])**, and **MAPI Property Tags ([MS-OXPROPS])**.
 
-This enables full forensic reading, parsing, and direct PST/MSG creation on **Linux, macOS, and Windows without requiring Microsoft Outlook or Windows MAPI DLLs installed**.
+This enables full forensic reading, parsing, and direct PST/MSG creation on **Windows and Linux without requiring Microsoft Outlook or Windows MAPI DLLs installed**.
 
 ---
 

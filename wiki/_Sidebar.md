@@ -16,7 +16,7 @@
 
 ---
 
-### ⚙️ Engineering & Client Tuning
+### ⚙️ Internals & Client Tuning
 * **[Migration Best Practices](Migration-Best-Practices-and-Tuning)**
 * **[Cross-Engine Compatibility](Cross-Engine-Compatibility-and-Checkpoints)**
 
