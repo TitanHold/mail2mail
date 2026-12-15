@@ -12,6 +12,12 @@ Part of the **GUAP** Ecosystem (`guap.ca`) • [**Project Hub & Web Documentatio
 
 > **Platform Support:** Windows (`x86_64`) and Linux (`x86_64`). macOS is currently not supported for the time being.
 
+<!-- GUAP-ALPHA-START -->
+## v1 Alpha Pre-Release
+
+- **Initial v1 Alpha Release (`2026.12.15-cd00`)**: [Mail2Mail v1 Alpha (2026.12.15-cd00)](https://github.com/TitanHold/mail2mail/releases/tag/2026.12.15-cd00) *(Windows `x86_64` and Linux `x86_64`; macOS not currently supported)*.
+<!-- GUAP-ALPHA-END -->
+
 **Repository:** [TitanHold/mail2mail](https://github.com/TitanHold/mail2mail) &bull; **Website:** [guap.ca/mail2mail/](https://guap.ca/mail2mail/) &bull; **Wiki:** [Mailbox Migration & Protocol Architecture Wiki](https://github.com/TitanHold/mail2mail/wiki)
 
 Convert between **MBOX**, **Thunderbird `ImapMail` / `Mail`** (mbox and Maildir modes), **Maildir / Maildir++**, **Apple Mail (`.emlx` / `.mbox` bundles)**, **Outlook `.msg`**, **Outlook for Mac `.olm`**, **Outlook `.pst`**, **MH / Sylpheed / Claws Mail**, **MMDF**, **Emacs Babyl**, **`.eml` trees**, **JMAP (RFC 8620/8621)**, and **compressed archives (`.gz`, `.bz2`, `.xz`, `.zip`, `.tar.gz`, `.tgz`)** into `.eml` folder hierarchies (`mail2eml`), standard `mboxrd` `.mbox` / `.mbox.gz` files (`mail2mbox`), or Microsoft Outlook **.pst** archives (`mail2pst`) with full folder hierarchy preservation, message flag mapping, size/year splitting, and resilient Outlook MAPI integration.
