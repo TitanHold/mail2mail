@@ -1,13 +1,16 @@
 # `mail2mail` — Universal Email & Mailbox Converter (`mail2eml` / `mail2mbox` / `mail2pst`)
 
+Part of the **GUAP** Ecosystem (`guap.ca`) • [**Project Hub & Web Documentation: https://guap.ca/mail2mail/**](https://guap.ca/mail2mail/) • [**Project Wiki**](https://github.com/TitanHold/mail2mail/wiki)
+
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-3776AB.svg)](pyproject.toml)
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](pyproject.toml)
 [![RFC Compliant](https://img.shields.io/badge/RFC-5322%20%7C%202045--2047%20%7C%203501%20%7C%204155%20%7C%208620--8621-success.svg)](docs/rfc_compliance/README.md)
+[![MCP: stdio JSON-RPC](https://img.shields.io/badge/MCP-stdio%20JSON--RPC%202.0%20(8%20Tools)-purple.svg)](mail2mcp.py)
 
 > [!WARNING]
 > **Status: Alpha — Active Development, Not Ready for Public Use** — `mail2mail` is currently under active development; APIs, CLI flags, and output formats are subject to change and are not yet ready for production or public use. Beta builds are planned for Q1 2027.
 
-**Repository:** [TitanHold/mail2mail](https://github.com/TitanHold/mail2mail) &bull; **Website:** [guap.ca/mail2mail/](https://guap.ca/mail2mail/) &bull; **Wiki:** [Mailbox Migration & Protocol Engineering Wiki](https://github.com/TitanHold/mail2mail/wiki)
+**Repository:** [TitanHold/mail2mail](https://github.com/TitanHold/mail2mail) &bull; **Website:** [guap.ca/mail2mail/](https://guap.ca/mail2mail/) &bull; **Wiki:** [Mailbox Migration & Protocol Architecture Wiki](https://github.com/TitanHold/mail2mail/wiki)
 
 Convert between **MBOX**, **Thunderbird `ImapMail` / `Mail`** (mbox and Maildir modes), **Maildir / Maildir++**, **Apple Mail (`.emlx` / `.mbox` bundles)**, **Outlook `.msg`**, **Outlook for Mac `.olm`**, **Outlook `.pst`**, **MH / Sylpheed / Claws Mail**, **MMDF**, **Emacs Babyl**, **`.eml` trees**, **JMAP (RFC 8620/8621)**, and **compressed archives (`.gz`, `.bz2`, `.xz`, `.zip`, `.tar.gz`, `.tgz`)** into `.eml` folder hierarchies (`mail2eml`), standard `mboxrd` `.mbox` / `.mbox.gz` files (`mail2mbox`), or Microsoft Outlook **.pst** archives (`mail2pst`) with full folder hierarchy preservation, message flag mapping, size/year splitting, and resilient Outlook MAPI integration.
 
@@ -22,7 +25,7 @@ Convert between **MBOX**, **Thunderbird `ImapMail` / `Mail`** (mbox and Maildir 
 | [`mail2mbox.py`](mail2mbox.py) (`mail2mbox`) | Convert any supported mail format or archive into standard `mboxrd` `.mbox` (or `.mbox.gz` / `.mbox.bz2` / `.mbox.xz`) file(s) | No (unless reading `.pst`) |
 | [`mail2pst.py`](mail2pst.py) (`mail2pst`) | Convert/import any supported mail format or archive into one or more Outlook `.pst` files (single PST, year-split, `N`-way split, or auto-rotated at `--max-pst-gb`) | Yes (`pywin32`) |
 | [`mail2jmap.py`](mail2jmap.py) (`mail2jmap`) | Native RFC 8620 / RFC 8621 JMAP client (Fastmail & JMAP servers) and static `.jmap` / `.jmap.json` ingestion | Only for `.pst` output |
-| [`mail2mcp.py`](mail2mcp.py) (`mail2mcp`) | JSON-RPC 2.0 `stdio` Model Context Protocol (MCP) server exposing 5 format-sniffing, conversion, auditing, and splitting tools to AI agents | Only for `.pst` conversion |
+| [`mail2mcp.py`](mail2mcp.py) (`mail2mcp`) | JSON-RPC 2.0 `stdio` Model Context Protocol (MCP) server exposing 8 policy-gated tools (4 read-only + 4 mutating) for format sniffing, conversion, auditing, splitting, validation, batching, and CSV export | Only for `.pst` conversion |
 | [`file_picker.py`](file_picker.py) | Cross-platform native host OS file, folder, and save dialogs (`--pick` / `--browse`) | No |
 | [`mail_formats.py`](mail_formats.py) | Shared multi-format detection, streaming, flag normalization, and folder hierarchy engine | No (Stdlib only; `pywin32` for `.pst` input) |
 | [`mail_audit.py`](mail_audit.py) | Pre-flight `--dry-run` inspection, CSV/JSONL audit manifests, failure logging, and SHA-256 chain-of-custody | No |
@@ -52,7 +55,7 @@ All commands share [`mail_formats.py`](mail_formats.py) and automatically detect
 
 ## Installation & Requirements
 
-- **Python 3.9+**
+- **Python 3.10+**
 - **Windows** with classic **Microsoft Outlook** desktop (M365 / 2021 / 2019 / 2016) when reading or writing `.pst` files (`mail2pst` or `.pst` input)
 
 ```bash
@@ -65,7 +68,7 @@ pip install -e .
 
 ### System & Environment Preparation Tips (Windows & Outlook)
 
-To ensure maximum throughput, zero data loss, and uninterrupted multi-gigabyte migrations, apply the following Windows and Outlook environment preparations:
+To ensure reliable throughput, checksum-verified integrity, and uninterrupted multi-gigabyte migrations, apply the following Windows and Outlook environment preparations:
 
 #### 1. Enable Windows Long Path Support (`MAX_PATH` 260-char Bypass)
 By default, Windows enforces a legacy 260-character maximum path limit. Deeply nested mail trees (e.g. `Thunderbird/ImapMail/account/[Gmail]/...` or long message subjects) can exceed this. While `mail2mail` uses extended-length prefixes (`\\?\`) internally, enabling system-wide long paths prevents issues with third-party utilities, standard Python scripts, and Windows Explorer:

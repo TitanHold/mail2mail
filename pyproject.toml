@@ -9,7 +9,7 @@ description = "Universal Email & Mailbox Converter (MBOX, Thunderbird ImapMail/M
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 authors = [
     { name = "mail2mail contributors" },
     { name = "Henrique Madson" },
@@ -37,7 +37,7 @@ keywords = [
     "fastmail",
 ]
 classifiers = [
-    "Development Status :: 5 - Production/Stable",
+    "Development Status :: 3 - Alpha",
     "Environment :: Console",
     "Intended Audience :: Developers",
     "Intended Audience :: System Administrators",
@@ -45,7 +45,6 @@ classifiers = [
     "Operating System :: OS Independent",
     "Operating System :: Microsoft :: Windows",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",

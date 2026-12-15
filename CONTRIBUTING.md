@@ -15,7 +15,7 @@ Thank you for your interest in contributing to **`mail2mail`**!
    ```bash
    pip install -e .
    ```
-   *(Note: `mail2eml`, `mail2mbox`, and `mail_formats` use only the Python 3.9+ standard library; `pywin32` and Classic Microsoft Outlook on Windows are only required for `.pst` input/output).*
+   *(Note: `mail2eml`, `mail2mbox`, and `mail_formats` use only the Python 3.10+ standard library; `pywin32` and Classic Microsoft Outlook on Windows are only required for `.pst` input/output).*
 
 ---
 
