@@ -168,8 +168,9 @@ Fixed in R3e: the summary has a `partial` count and the text report shows
 `Partial=N` and a `SUCCEEDED-PARTIAL` badge. `mail2mail batch` exits 3 when no job failed
 but at least one was partial, unless `--allow-partial` is passed; failure (1) and
 interruption (130) take precedence. The checkpoint records `partial`, and `--resume` still
-skips a partial job (a re-run would repeat the same failures and is not idempotent until
-R3c) but reports it with `partial: true` and exit code 3, so a resumed run keeps the signal.
+skips a partial job (a re-run would repeat the same failures; R3c has since made
+idempotent re-runs safe for identical messages) and reports it with `partial: true` and
+exit code 3, so a resumed run keeps the signal.
 
 ## Not reviewed
 

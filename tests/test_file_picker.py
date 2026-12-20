@@ -155,6 +155,14 @@ class TestFilePicker(unittest.TestCase):
 
     def test_powershell_escape_and_fallback_wrappers(self):
         self.assertEqual(file_picker._ps_escape("O'Brien\r\n\x00Mail"), "O''Brien  Mail")
+        self.assertEqual(
+            file_picker._ps_escape("a\u2018b\u2019c\u201ad\u201be"),
+            "a\u2018\u2018b\u2019\u2019c\u201a\u201ad\u201b\u201be",
+        )
+        self.assertEqual(
+            file_picker._applescript_escape('dir\\name"q\r\n\x00end'),
+            'dir\\\\name\\"q  end',
+        )
 
         mock_proc = MagicMock(stdout="C:\\Mail\\picked.pst\n")
         with patch("file_picker.subprocess.run", return_value=mock_proc) as mock_run:

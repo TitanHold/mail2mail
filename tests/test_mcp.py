@@ -1474,6 +1474,87 @@ class TestMail2Mcp(unittest.TestCase):
             })
         self.assertEqual(rec_resp["error"]["code"], -32602)
 
+    def test_dry_run_previews_do_not_leak_existing_file_contents(self):
+        sentinel = "TOP_SECRET_DRY_RUN_SENTINEL_DO_NOT_LEAK"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            secret_path = os.path.join(tmpdir, "secret.txt")
+            with open(secret_path, "w", encoding="utf-8") as f:
+                f.write(sentinel)
+            new_dest = os.path.join(tmpdir, "new_out.eml")
+
+            cases = [
+                (
+                    "mail2mail_convert",
+                    {
+                        "source": self.sample_mbox,
+                        "destination": new_dest,
+                        "target_format": "eml",
+                        "audit_log": secret_path,
+                        "dry_run": True,
+                    },
+                    "previous_audit_text",
+                ),
+                (
+                    "mail2mail_audit",
+                    {
+                        "path": self.sample_mbox,
+                        "output_csv": secret_path,
+                        "dry_run": True,
+                    },
+                    "previous_csv_text",
+                ),
+                (
+                    "mail2mail_export_csv",
+                    {
+                        "kind": "jmap_log",
+                        "input_path": secret_path,
+                        "output_path": secret_path,
+                        "dry_run": True,
+                    },
+                    "previous_csv_text",
+                ),
+            ]
+            for tool_name, arguments, field_name in cases:
+                resp = mail2mcp.handle_jsonrpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 950,
+                        "method": "tools/call",
+                        "params": {"name": tool_name, "arguments": arguments},
+                    },
+                    dry_run_only=True,
+                )
+                self.assertFalse(resp["result"]["isError"], resp)
+                raw_text = resp["result"]["content"][0]["text"]
+                self.assertNotIn(sentinel, raw_text, f"{tool_name} leaked file contents in dry_run")
+                payload = json.loads(raw_text)
+                self.assertIsNone(payload["rollback_snapshot"]["before_state"][field_name])
+                self.assertFalse(payload["rollback_snapshot"]["restorable"])
+
+    def test_stdio_server_rejects_oversized_line_and_drains(self):
+        # Unit check on _read_bounded_line draining cleanly to next line
+        stream = io.StringIO('0123456789ABCDEF\n{"ok":true}\n')
+        self.assertEqual(mail2mcp._read_bounded_line(stream, max_bytes=8), (None, True))
+        self.assertEqual(mail2mcp._read_bounded_line(stream, max_bytes=32), ('{"ok":true}\n', False))
+        self.assertEqual(mail2mcp._read_bounded_line(stream, max_bytes=32), (None, False))
+
+        # Integration check on run_stdio_server returning -32600 and handling next valid request
+        oversized = "x" * 128 + "\n"
+        ping = json.dumps({"jsonrpc": "2.0", "id": 951, "method": "ping"}) + "\n"
+        fake_in = io.StringIO(oversized + ping)
+        fake_out = io.StringIO()
+        with (
+            patch.object(sys, "stdin", fake_in),
+            patch.object(sys, "stdout", fake_out),
+            patch.object(mail2mcp, "_MAX_RPC_LINE_BYTES", 64),
+        ):
+            mail2mcp.run_stdio_server()
+        lines = [json.loads(ln) for ln in fake_out.getvalue().splitlines() if ln.strip()]
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(lines[0]["error"]["code"], -32600)
+        self.assertIsNone(lines[0]["id"])
+        self.assertEqual(lines[1]["id"], 951)
+
 
 if __name__ == "__main__":
     unittest.main()

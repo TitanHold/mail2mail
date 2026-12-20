@@ -9,7 +9,7 @@ This specification defines the shared interoperability contract between **`mail2
 1. **Strict Decoupling**: Neither project depends on the other as a submodule, library, or compile-time dependency.
 2. **Black-Box Testing**: Testing is conducted via standard CLI invocation, standard email file formats (`.eml`, `.mbox`), and shared audit manifests.
 3. **Format Parity**: Both engines parse and emit RFC 5322 MIME, RFC 4155 / `mboxrd`, and RFC 3501 Modified UTF-7 with identical semantic meaning and flag mapping.
-4. **State Interoperability**: Both tools read and write the exact same SQLite Write-Ahead Logging (WAL) state database and CSV audit manifest format.
+4. **State Interoperability**: Both tools exchange incremental checkpoint state via JSON (`.json`) and JSON Lines (`.jsonl`). SQLite Write-Ahead Logging (WAL) `.sqlite`/`.db` state databases are supported by `mail2mail` only; `mail2rust` does not read or write SQLite `--state-file` databases.
 
 ---
 
@@ -20,11 +20,12 @@ Both `mail2mail` and `mail2rust` implement the following standardized command-li
 ### 2.1 Subcommands
 * `eml`: Convert mail sources into `.eml` directory trees.
 * `mbox`: Convert mail sources into `.mbox` (or compressed `.mbox.gz`) files.
-* `pst`: Convert mail sources into Microsoft Outlook `.pst` files (Windows MAPI).
+* `pst`: Convert mail sources into Microsoft Outlook `.pst` files (Windows MAPI in `mail2mail`; pure-Rust `[MS-PST]` writer in `mail2rust`).
 
 ### 2.2 Standard Exit Codes
-* **`0`**: Migration completed successfully.
+* **`0`**: Migration completed successfully with no failed or degraded messages.
 * **`1`**: Fatal error (e.g., source not found, unrecoverable I/O error).
+* **`3`**: Partial / degraded completion (conversion finished, but one or more messages recorded `FAILED` or `DEGRADED` status). In `mail2mail batch`, exit code `3` is returned when no job failed and at least one job was partial (unless `--allow-partial` is passed).
 * **`130`**: Gracefully halted by user request (`SIGINT` / Ctrl+C, `SIGTERM`, or interactive `q` stop).
 
 ### 2.3 Shared Filter & Capacity Flags
@@ -35,7 +36,7 @@ Both `mail2mail` and `mail2rust` implement the following standardized command-li
 | `--include-folder <glob>` | Folder inclusion rule | Case-insensitive glob matching full path or segment. Repeatable. |
 | `--exclude-folder <glob>` | Folder exclusion rule | Case-insensitive glob matching full path or segment. Repeatable. |
 | `--split-size <size>` | Dynamic capacity splitting | Accepts human strings (`20GB`, `500MB`, `15G`, `4g`, `1024K`, raw bytes). |
-| `--state-file <path>` | Incremental delta state cache | Path to shared SQLite (`.sqlite`, `.db`) or JSON Lines (`.jsonl`) database. |
+| `--state-file <path>` | Incremental delta state cache | Cross-engine hand-off uses JSON (`.json`) or JSON Lines (`.jsonl`). SQLite (`.sqlite`, `.db`) is supported by `mail2mail` only. |
 | `--audit-log <path>` | Forensic manifest | Path to output `.csv` or `.jsonl` audit log. |
 | `--dedup <mode>` | Deduplication mode | `none`, `auto`, `message-id`, `sha256`. |
 
@@ -43,7 +44,7 @@ Both `mail2mail` and `mail2rust` implement the following standardized command-li
 
 ## 3. Incremental Delta State & Checkpoint Contract (`--state-file`, `--resume`)
 
-Both applications support seamless, bidirectional state hand-off across runs. Two storage formats are supported:
+Cross-engine bidirectional state hand-off between `mail2mail` and `mail2rust` uses **JSON (`.json`)** or **JSON Lines (`.jsonl`)**. SQLite WAL (`.sqlite` / `.db`) is a `mail2mail`-only local cache format.
 
 ### 3.1 JSON Checkpoint Format (`.json`)
 For direct bidirectional delta synchronization between Python and Rust engines, checkpoints are serialized as standard JSON:
@@ -77,9 +78,9 @@ For direct bidirectional delta synchronization between Python and Rust engines, 
   - Python resumes via `mail2eml.export_to_eml(..., resume="checkpoint.json")`.
   - Python loads the JSON checkpoint and skips all previously migrated items.
 
-### 3.2 SQLite Delta State Cache Contract (`.sqlite`, `.db`)
+### 3.2 SQLite Delta State Cache (`mail2mail` only; `.sqlite`, `.db`)
 
-When `--state-file <path.sqlite>` is provided in Python or SQLite-enabled environments:
+When `--state-file <path.sqlite>` is provided to **`mail2mail`** (not supported by `mail2rust`):
 
 ```sql
 PRAGMA journal_mode=WAL;
@@ -108,22 +109,28 @@ CREATE INDEX IF NOT EXISTS idx_sha ON completed_records(sha256);
 
 ---
 
-## 4. Structured Audit Manifest Contract (`--audit-log`)
+## 4. Structured Audit & Forensic CSV Manifest Formats
 
-When `--audit-log <manifest.csv>` is specified, both tools write RFC 4180 compliant CSV files with the exact header row:
+`mail2mail` and `mail2rust` currently emit **separate** RFC 4180 CSV schemas:
 
-```csv
-timestamp,status,source_file,source_folder,target_location,message_id,subject,date,sender,recipients,size_bytes,attachment_count,sha256,notes
-```
+* **`mail2mail` audit log (`--audit-log <manifest.csv>`)**:
+  ```csv
+  timestamp,status,source_file,source_folder,target_location,message_id,subject,date,sender,recipients,size_bytes,attachment_count,sha256,notes
+  ```
+* **`mail2rust` forensic manifest CSV (`export_manifest_csv` / `mail2rust_audit --output-csv`)**:
+  ```csv
+  bates_number,message_id,subject,sender,date,sha256,md5,size_bytes,folder_path,legal_hold
+  ```
 
-### Valid Status Values:
+### Valid `mail2mail` Status Values:
 * `SUCCESS`: Message was successfully written/imported.
+* `DEGRADED`: Message was written, but with lossy fallback/truncation or recoverable structural degradation (triggers exit code `3`).
 * `SKIPPED_DUPLICATE`: Message was identified as a duplicate via `--dedup`.
 * `SKIPPED_DATE`: Message fell outside `--since` / `--until` date range.
 * `SKIPPED_DELETED`: Message was marked as deleted/expunged and `--include-deleted` was not set.
 * `SKIPPED_FOLDER`: Message was filtered by `--include-folder` or `--exclude-folder`.
 * `SKIPPED_STATE_CACHE`: Message was already processed in a prior pass (`--state-file`).
-* `FAILED`: Message extraction or write failed (details in `notes`).
+* `FAILED`: Message extraction or write failed (details in `notes`; triggers exit code `3`).
 
 ---
 

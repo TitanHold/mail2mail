@@ -168,7 +168,11 @@ def _tk_pick_save_file(
 def _ps_escape(value: str) -> str:
     """Sanitize a string for safe interpolation inside a PowerShell single-quoted literal."""
     cleaned = value.replace("\x00", "").replace("\r", " ").replace("\n", " ")
-    return cleaned.replace("'", "''")
+    # PowerShell treats ASCII ' and curly single quotes U+2018-U+201B as string delimiters;
+    # doubling each prevents premature quote termination across parser versions.
+    for quote in ("'", "\u2018", "\u2019", "\u201a", "\u201b"):
+        cleaned = cleaned.replace(quote, quote * 2)
+    return cleaned
 
 
 def _powershell_pick_file(
@@ -281,7 +285,8 @@ if ($res -eq [System.Windows.Forms.DialogResult]::OK) {{
 
 def _applescript_escape(s: str) -> str:
     """Escape a string for double-quoted AppleScript literals."""
-    return s.replace("\\", "\\\\").replace('"', '\\"')
+    cleaned = s.replace("\x00", "").replace("\r", " ").replace("\n", " ")
+    return cleaned.replace("\\", "\\\\").replace('"', '\\"')
 
 
 def _macos_pick_open_file(

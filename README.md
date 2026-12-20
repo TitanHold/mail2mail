@@ -69,9 +69,12 @@ All commands share [`mail_formats.py`](mail_formats.py) and automatically detect
 ```bash
 git clone https://github.com/TitanHold/mail2mail.git
 cd mail2mail
-pip install -r requirements.txt
-# Or install as CLI commands (mail2mail, mail2eml, mail2mbox, mail2pst):
+# Install as editable CLI package from pyproject.toml (zero required third-party deps on Linux/macOS):
 pip install -e .
+# Or with uv:
+# uv pip install -e .
+# Optional Windows PST/Outlook COM support (pywin32>=306) is declared automatically via pyproject.toml on win32.
+# (CLI commands installed: mail2mail, mail2eml, mail2mbox, mail2pst, mail2jmap, mail2mcp, mail2batch)
 ```
 
 ### System & Environment Preparation Tips (Windows & Outlook)
@@ -366,23 +369,26 @@ Key JMAP Capabilities:
 
 ### 6) Model Context Protocol (MCP) Server for AI Agents (`mail2mail mcp` or `mail2mcp.py`)
 
-`mail2mail` includes a built-in policy-gated [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server allowing LLM agents (Claude Desktop, Cursor, Google Antigravity, AutoGPT) to inspect, classify, convert, audit, and split mailbox archives over standard JSON-RPC 2.0 stdio (**5 total tools: `3` read-only + `2` mutating; exact tool count unchanged**) and advertising `capabilities.experimental.guapRollback = true` in `initialize`.
+`mail2mail` includes a built-in policy-gated [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server allowing LLM agents (Claude Desktop, Cursor, Google Antigravity, AutoGPT) to inspect, classify, convert, audit, split, validate, batch-run, and export CSV reports over standard JSON-RPC 2.0 stdio (**8 total tools: `4` read-only + `4` mutating**) and advertising `capabilities.experimental.guapRollback = true` in `initialize`.
 
 #### Policy Modes, Stdlib Schema Validation & `guap/rollback`
-- **Default (`ReadOnlyOnly`)**: All **3 read-only tools** execute freely. Disk-writing tools (`mail2mail_convert`, `mail2mail_split`) and `mail2mail_audit` with `output_csv` are **refused with JSON-RPC error `-32003` (`SAFETY REFUSAL`)**.
-- **`--dry-run-only` (`DryRunOnly`)**: Permits `dry_run: true` previews while denying all live disk writes (`-32003`); takes fail-safer precedence over `--allow-mutating`.
+- **Default (`ReadOnlyOnly`)**: All **4 read-only tools** execute freely (note: `mail2mail_audit` is read-only when `output_csv` is omitted and **conditionally mutating** when `output_csv` is provided). Disk-writing tools (`mail2mail_convert`, `mail2mail_split`, `mail2mail_batch`, `mail2mail_export_csv`) and `mail2mail_audit` with `output_csv` are **refused with JSON-RPC error `-32003` (`SAFETY REFUSAL`)**.
+- **`--dry-run-only` (`DryRunOnly`)**: Permits `dry_run: true` previews while denying all live disk writes (`-32003`); takes fail-safer precedence over `--allow-mutating`. Pre-existing target/audit/CSV file contents are never read into dry-run preview snapshots.
 - **`--allow-mutating` (`AllowMutating`)**: Permits disk-writing tools/flags only when `confirm_destructive: true` is passed explicitly (otherwise returns `-32003`).
 - **Policy-First Stdlib Schema Validation (`-32003` before `-32602`)**: `mail2mcp.py` implements a zero-dependency Python stdlib JSON Schema validator (`_validate_against_schema`) executed **after** `-32003` `_enforce_policy` checks (and enforces `"minimum": 1` on `mail2mail_split` `max_volume_mb`).
-- **`RollbackSnapshot` & `guap/rollback`**: `mail2mail_convert` (output cleanup + optional `audit_log` restore up to `4 MiB` when destination did not exist prior), `mail2mail_split` (removes newly created `created_entries` and empty newly created `destination_dir`), and `mail2mail_audit` (`output_csv` restore/cleanup up to `4 MiB`) emit `rollback_snapshot` payloads restored via `guap/rollback`.
+- **`RollbackSnapshot` & `guap/rollback`**: `mail2mail_convert` (output cleanup + optional `audit_log` restore up to `4 MiB` when destination did not exist prior), `mail2mail_split` (removes newly created `created_entries` and empty newly created `destination_dir`), `mail2mail_batch` (removes newly created batch targets), `mail2mail_export_csv` (output CSV restore/cleanup up to `4 MiB`), and `mail2mail_audit` (`output_csv` restore/cleanup up to `4 MiB`) emit `rollback_snapshot` payloads restored via `guap/rollback`.
 
-#### Exposed Agent Tools (`3` Read-Only + `2` Mutating):
-- **Read-Only (`3`)**:
+#### Exposed Agent Tools (`4` Read-Only + `4` Mutating):
+- **Read-Only (`4`)**:
   1. **`mail2mail_info`**: Inspects platform, Python version, and Outlook COM availability.
   2. **`mail2mail_sniff`**: Classifies 15+ email archive formats via magic bytes.
-  3. **`mail2mail_audit`**: Forensic auditing: calculates SHA-256 Merkle root and Bates metadata (optional `output_csv` export writes to disk and requires `--allow-mutating` + `confirm_destructive: true`).
-- **Mutating / Disk-Writing (`2`, `-32003` under `ReadOnlyOnly`; require `--allow-mutating` + `confirm_destructive: true`)**:
-  4. **`mail2mail_convert`**: Converts mailboxes between EML, MBOX, and PST (with graceful cross-platform handling).
-  5. **`mail2mail_split`**: Splits large mailboxes by size or year into chunked volumes.
+  3. **`mail2mail_audit`**: Forensic auditing: calculates SHA-256 Merkle root and Bates metadata (read-only by default; **conditionally mutating** when `output_csv` is specified, requiring `--allow-mutating` + `confirm_destructive: true`).
+  4. **`mail2mail_validate`**: Validates mailbox files against format specifications and optionally reconciles against the original source.
+- **Mutating / Disk-Writing (`4`, `-32003` under `ReadOnlyOnly`; require `--allow-mutating` + `confirm_destructive: true`)**:
+  5. **`mail2mail_convert`**: Converts mailboxes between EML, MBOX, and PST (with graceful cross-platform handling).
+  6. **`mail2mail_split`**: Splits large mailboxes by size or year into chunked volumes.
+  7. **`mail2mail_batch`**: Executes a JSON batch manifest containing queued conversion jobs with dependency ordering, concurrency, and checkpointing.
+  8. **`mail2mail_export_csv`**: Exports JMAP telemetry JSONL logs or batch JSON reports to spreadsheet-safe CSV files.
 
 #### Running the MCP Server:
 ```bash

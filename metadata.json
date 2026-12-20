@@ -91,7 +91,7 @@
     {
       "id": "mail2mail_audit",
       "readOnly": true,
-      "summary": "Forensic audit: computes cryptographic SHA-256 item hashes, Bates numbering, and CSV manifest.",
+      "summary": "Forensic audit: computes cryptographic SHA-256 item hashes and Bates numbering. Read-only by default; conditionally mutating when output_csv is specified (writes CSV manifest and requires --allow-mutating + confirm_destructive: true).",
       "target_mode": "dual",
       "is_mutating": false,
       "offline_args": [
