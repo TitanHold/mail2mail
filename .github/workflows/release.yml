@@ -24,11 +24,11 @@ permissions:
 
 jobs:
   build:
-    name: Build & Verify Python Distribution
+    name: Build & Verify Source Distribution
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
-      contents: write
+      contents: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -46,13 +46,43 @@ jobs:
       - name: Build Source & Docs Bundle
         run: |
           mkdir -p dist/mail2mail-python
-          cp -r *.py pyproject.toml README.md LICENSE NOTICE CHANGELOG.md metadata.json mcp.json dist/mail2mail-python/
-          cp -r tests dist/mail2mail-python/
+          cp -r *.py pyproject.toml README.md LICENSE NOTICE CHANGELOG.md metadata.json mcp.json \
+            server.ts serverAuth.ts serverJmapSecurity.ts package.json bun.lock index.html tsconfig.json vite.config.ts \
+            dist/mail2mail-python/
+          cp -r tests src docs dist/mail2mail-python/
           tar -czvf "dist/mail2mail-python.tar.gz" -C dist mail2mail-python
           cd dist
           python -m zipfile -c mail2mail-python.zip mail2mail-python
           sha256sum mail2mail-python.tar.gz mail2mail-python.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: mail2mail-release-dist
+          path: |
+            dist/mail2mail-python.tar.gz
+            dist/mail2mail-python.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    environment: release-approval
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: mail2mail-release-dist
+          path: dist
 
       - name: Determine Tag Name
         id: get_tag

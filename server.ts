@@ -18,10 +18,24 @@ import {
 } from './serverJmapSecurity';
 
 const PORT = Number(process.env.PORT ?? 3000);
-// Loopback by default: the log endpoints expose audit data (subjects, senders,
-// recipients) without authentication. Set HOST to listen on other interfaces.
+// Loopback by default: log and batch-queue endpoints are unauthenticated only for
+// loopback requests on a loopback bind host; logsAuth automatically requires Bearer
+// authentication when bound to a non-loopback HOST, when MAIL2MAIL_REQUIRE_AUTH_FOR_LOGS=1,
+// or when the request Host header is non-loopback.
 const HOST = (process.env.HOST ?? '127.0.0.1').trim() || '127.0.0.1';
 const LOOPBACK_HOSTNAMES = ['localhost', '127.0.0.1', '::1'];
+const LOOPBACK_IPV4_RE = /^127\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
+
+/** Return true for localhost, ::1, and the full IPv4 127.0.0.0/8 loopback range. */
+export function isLoopbackHostname(hostname: string): boolean {
+  const value = hostname.trim().toLowerCase();
+  return (
+    value === 'localhost' ||
+    value === '::1' ||
+    value === '0:0:0:0:0:0:0:1' ||
+    LOOPBACK_IPV4_RE.test(value)
+  );
+}
 
 /** Hostname part of a Host header, lower-cased, without port or IPv6 brackets. */
 export function hostnameFromHostHeader(hostHeader: string | undefined): string | null {
@@ -642,7 +656,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
     ? (hostnameFromHostHeader(rawConfiguredHost) ?? rawConfiguredHost.toLowerCase())
     : '';
   const hasNonLoopbackBindHost =
-    configuredHostname !== '' && !LOOPBACK_HOSTNAMES.includes(configuredHostname);
+    configuredHostname !== '' && !isLoopbackHostname(configuredHostname);
   const envRequireAuthForLogs =
     (process.env.MAIL2MAIL_REQUIRE_AUTH_FOR_LOGS ?? '').trim() === '1';
 
@@ -653,7 +667,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
     }
     const reqHostname = hostnameFromHostHeader(req.headers.host);
     const isNonLoopbackRequestHost =
-      !reqHostname || !LOOPBACK_HOSTNAMES.includes(reqHostname);
+      !reqHostname || !isLoopbackHostname(reqHostname);
     if (
       options.requireAuthForLogs === true ||
       envRequireAuthForLogs ||
@@ -671,7 +685,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
   const telemetryWriteLocks = new Map<string, Promise<void>>();
   app.use((req: Request, res: Response, next) => {
     const hostname = hostnameFromHostHeader(req.headers.host);
-    if (!hostname || !allowedHostnames.has(hostname)) {
+    if (!hostname || (!isLoopbackHostname(hostname) && !allowedHostnames.has(hostname))) {
       res.status(403).json({
         error: 'Host header not allowed. Add it to MAIL2MAIL_ALLOWED_HOSTS to serve this name.',
       });
@@ -1107,7 +1121,7 @@ async function startServer() {
   app.listen(PORT, HOST, () => {
     console.log(`mail2mail JMAP analytics server listening on http://${HOST.includes(':') ? `[${HOST}]` : HOST}:${PORT}`);
     const boundHostname = hostnameFromHostHeader(HOST) ?? HOST.toLowerCase();
-    if (!LOOPBACK_HOSTNAMES.includes(boundHostname)) {
+    if (!isLoopbackHostname(boundHostname)) {
       console.warn(
         `[INFO] Listening on non-loopback address ${HOST}: Bearer authentication is automatically required for log and batch-queue endpoints.`
       );

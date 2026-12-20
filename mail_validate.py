@@ -794,6 +794,50 @@ def _validate_msg_file(
     return 1, 1 if ok else 0
 
 
+_ZIP_INTEGRITY_CHUNK_BYTES = 64 * 1024
+
+
+def _verify_zip_integrity_bounded(zf: zipfile.ZipFile) -> Optional[str]:
+    """Verify ZIP member CRCs while enforcing the decompression safety caps.
+
+    Returns the name of the first corrupt/encrypted member, or None when every
+    member verifies. Raises ArchiveSizeLimitError as soon as a member or the
+    archive total would exceed MAX_ARCHIVE_ENTRY_BYTES / MAX_ARCHIVE_TOTAL_BYTES,
+    instead of letting zipfile.ZipFile.testzip() decompress an archive bomb
+    without limits.
+    """
+    remaining_total = MAX_ARCHIVE_TOTAL_BYTES
+    for info in zf.infolist():
+        if info.is_dir():
+            continue
+        member = info.filename
+        if info.flag_bits & 0x1:
+            return member
+        entry_read = 0
+        try:
+            with zf.open(info, "r") as fp:
+                while True:
+                    room = min(MAX_ARCHIVE_ENTRY_BYTES - entry_read, remaining_total)
+                    chunk = fp.read(min(_ZIP_INTEGRITY_CHUNK_BYTES, room + 1))
+                    if not chunk:
+                        break
+                    entry_read += len(chunk)
+                    remaining_total -= len(chunk)
+                    if entry_read > MAX_ARCHIVE_ENTRY_BYTES:
+                        raise ArchiveSizeLimitError(
+                            f"Decompressed archive entry '{member}' exceeds maximum allowed size "
+                            f"({MAX_ARCHIVE_ENTRY_BYTES} bytes)"
+                        )
+                    if remaining_total < 0:
+                        raise ArchiveSizeLimitError(
+                            f"Decompressed archive total '{member}' exceeds maximum allowed size "
+                            f"({MAX_ARCHIVE_TOTAL_BYTES} bytes)"
+                        )
+        except zipfile.BadZipFile:
+            return member
+    return None
+
+
 def _validate_olm_file(
     path: str,
     collector: _ValidationCollector,
@@ -806,7 +850,7 @@ def _validate_olm_file(
     valid_msgs = 0
     try:
         with zipfile.ZipFile(lp, "r") as zf:
-            bad_member = zf.testzip()
+            bad_member = _verify_zip_integrity_bounded(zf)
             if bad_member is not None:
                 collector.add_error("OLM_ZIP_CRC_ERROR", f"ZIP CRC failure on archive member '{bad_member}'.", path)
                 collector.add_check("olm_zip_integrity", False, f"Corrupt ZIP entry: {bad_member}")
@@ -1120,8 +1164,8 @@ def _validate_maildir(
                 fpath = os.path.join(sub_dir, fn)
                 if not os.path.isfile(fpath):
                     continue
-                # Validate Maildir info suffix (:2,<flags> or ;2,<flags> on Windows)
-                for sep in (":2,", ";2,"):
+                # Validate Maildir info suffix (:2,<flags>, ;2,<flags>, or !2,<flags> on Windows)
+                for sep in (":2,", ";2,", "!2,"):
                     if sep in fn:
                         flags_str = fn.split(sep, 1)[1]
                         if not set(flags_str).issubset(MAILDIR_VALID_FLAGS):
@@ -1296,25 +1340,63 @@ def _validate_archive_file(
     if detected == "ZIP":
         try:
             with zipfile.ZipFile(lp, "r") as zf:
-                bad = zf.testzip()
+                bad = _verify_zip_integrity_bounded(zf)
                 if bad is not None:
                     collector.add_error("ZIP_CRC_ERROR", f"ZIP CRC failure on member '{bad}'.", path)
                     collector.add_check("zip_container_integrity", False, f"Corrupt member: {bad}")
                     return 0, 0
                 collector.add_check("zip_container_integrity", True, f"Verified ZIP CRC ({len(zf.namelist())} entries).")
+        except ArchiveSizeLimitError as exc:
+            collector.add_error("ARCHIVE_SIZE_LIMIT", str(exc), path)
+            collector.add_check("zip_container_integrity", False, str(exc))
+            return 0, 0
         except zipfile.BadZipFile as exc:
             collector.add_error("ZIP_CORRUPT", f"Invalid ZIP archive: {exc}", path)
             collector.add_check("zip_container_integrity", False, str(exc))
             return 0, 0
     elif detected == "TAR":
+        close_handles: List[Any] = []
         try:
-            with tarfile.open(lp, "r:*") as tf:
-                members = tf.getmembers()
-            collector.add_check("tar_container_integrity", True, f"Verified TAR archive ({len(members)} entries).")
+            comp = mail_formats._peek_tar_compression(lp)
+            if comp in ("gz", "bz2", "xz"):
+                decomp = (
+                    gzip.open(lp, "rb")
+                    if comp == "gz"
+                    else bz2.open(lp, "rb")
+                    if comp == "bz2"
+                    else lzma.open(lp, "rb")
+                )
+                close_handles.append(decomp)
+                bounded_tar = _BoundedStream(
+                    decomp,
+                    MAX_ARCHIVE_TOTAL_BYTES,
+                    label=path,
+                    limit_kind="archive total",
+                )
+                tf = tarfile.open(fileobj=bounded_tar, mode="r|")
+            else:
+                raw_tar = open(lp, "rb")
+                close_handles.append(raw_tar)
+                tf = tarfile.open(fileobj=raw_tar, mode="r|")
+            close_handles.append(tf)
+            member_count = 0
+            for _member in tf:
+                member_count += 1
+            collector.add_check("tar_container_integrity", True, f"Verified TAR archive ({member_count} entries).")
+        except ArchiveSizeLimitError as exc:
+            collector.add_error("ARCHIVE_SIZE_LIMIT", str(exc), path)
+            collector.add_check("tar_container_integrity", False, str(exc))
+            return 0, 0
         except Exception as exc:
             collector.add_error("TAR_CORRUPT", f"Invalid or truncated TAR archive: {exc}", path)
             collector.add_check("tar_container_integrity", False, str(exc))
             return 0, 0
+        finally:
+            for handle in reversed(close_handles):
+                try:
+                    handle.close()
+                except Exception:
+                    pass
 
     total_msgs = 0
     valid_msgs = 0

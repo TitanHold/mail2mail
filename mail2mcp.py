@@ -966,7 +966,7 @@ def _validate_against_schema(schema: Any, instance: Any, path: str = "$") -> Opt
     return None
 
 
-def _capture_convert_prestate(args: Dict[str, Any]) -> Dict[str, Any]:
+def _capture_convert_prestate(args: Dict[str, Any], include_file_contents: bool = True) -> Dict[str, Any]:
     norm_dest = _safe_cli_path(args["destination"], "destination")
     dest_existed = os.path.exists(norm_dest)
     parent_dir = os.path.dirname(norm_dest)
@@ -978,7 +978,12 @@ def _capture_convert_prestate(args: Dict[str, Any]) -> Dict[str, Any]:
     if isinstance(audit_log_raw, str) and audit_log_raw.strip():
         norm_audit = _safe_cli_path(audit_log_raw, "audit_log")
         audit_existed = os.path.exists(norm_audit)
-        if audit_existed and os.path.isfile(norm_audit) and os.path.getsize(norm_audit) <= _MAX_INLINE_BACKUP_BYTES:
+        if (
+            include_file_contents
+            and audit_existed
+            and os.path.isfile(norm_audit)
+            and os.path.getsize(norm_audit) <= _MAX_INLINE_BACKUP_BYTES
+        ):
             try:
                 with open(norm_audit, "r", encoding="utf-8") as f:
                     previous_audit_text = f.read()
@@ -995,13 +1000,18 @@ def _capture_convert_prestate(args: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _capture_audit_prestate(args: Dict[str, Any]) -> Dict[str, Any]:
+def _capture_audit_prestate(args: Dict[str, Any], include_file_contents: bool = True) -> Dict[str, Any]:
     csv_path = _safe_cli_path(args["output_csv"].strip(), "output_csv")
     csv_existed = os.path.exists(csv_path)
     parent_dir = os.path.dirname(csv_path)
     parent_existed = os.path.exists(parent_dir) if parent_dir else True
     previous_csv_text: Optional[str] = None
-    if csv_existed and os.path.isfile(csv_path) and os.path.getsize(csv_path) <= _MAX_INLINE_BACKUP_BYTES:
+    if (
+        include_file_contents
+        and csv_existed
+        and os.path.isfile(csv_path)
+        and os.path.getsize(csv_path) <= _MAX_INLINE_BACKUP_BYTES
+    ):
         try:
             with open(csv_path, "r", encoding="utf-8") as f:
                 previous_csv_text = f.read()
@@ -1052,13 +1062,18 @@ def _capture_batch_prestate(args: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _capture_export_csv_prestate(args: Dict[str, Any]) -> Dict[str, Any]:
+def _capture_export_csv_prestate(args: Dict[str, Any], include_file_contents: bool = True) -> Dict[str, Any]:
     csv_path = _safe_cli_path(args["output_path"], "output_path")
     csv_existed = os.path.exists(csv_path)
     parent_dir = os.path.dirname(csv_path)
     parent_existed = os.path.exists(parent_dir) if parent_dir else True
     previous_csv_text: Optional[str] = None
-    if csv_existed and os.path.isfile(csv_path) and os.path.getsize(csv_path) <= _MAX_INLINE_BACKUP_BYTES:
+    if (
+        include_file_contents
+        and csv_existed
+        and os.path.isfile(csv_path)
+        and os.path.getsize(csv_path) <= _MAX_INLINE_BACKUP_BYTES
+    ):
         try:
             with open(csv_path, "r", encoding="utf-8") as f:
                 previous_csv_text = f.read()
@@ -1398,7 +1413,8 @@ def handle_jsonrpc(
                     "arguments": {k: v for k, v in args.items() if k != "confirm_destructive"},
                 }
                 if name == "mail2mail_convert":
-                    pre = _capture_convert_prestate(args)
+                    # Never read arbitrary pre-existing file contents into a dry-run preview snapshot.
+                    pre = _capture_convert_prestate(args, include_file_contents=False)
                     restorable = not pre["dest_existed"] and (
                         not pre["audit_existed"] or pre["previous_audit_text"] is not None
                     )
@@ -1411,7 +1427,7 @@ def handle_jsonrpc(
                         is_live_issued=False,
                     )
                 elif name == "mail2mail_audit":
-                    pre = _capture_audit_prestate(args)
+                    pre = _capture_audit_prestate(args, include_file_contents=False)
                     restorable = not pre["csv_existed"] or pre["previous_csv_text"] is not None
                     res["rollback_snapshot"] = _build_rollback_snapshot(
                         "mail2mail_audit",
@@ -1442,7 +1458,7 @@ def handle_jsonrpc(
                         is_live_issued=False,
                     )
                 elif name == "mail2mail_export_csv":
-                    pre = _capture_export_csv_prestate(args)
+                    pre = _capture_export_csv_prestate(args, include_file_contents=False)
                     restorable = not pre["csv_existed"] or pre["previous_csv_text"] is not None
                     res["rollback_snapshot"] = _build_rollback_snapshot(
                         "mail2mail_export_csv",
@@ -1773,6 +1789,37 @@ def handle_jsonrpc(
     }
 
 
+_MAX_RPC_LINE_BYTES = 16 * 1024 * 1024
+
+
+def _read_bounded_line(stream: Any, max_bytes: int = _MAX_RPC_LINE_BYTES) -> Tuple[Optional[str], bool]:
+    """Read one newline-delimited JSON-RPC line bounded by UTF-8 byte length.
+
+    Returns ``(None, False)`` on EOF, ``(line, False)`` within budget, or
+    ``(None, True)`` after draining the remainder of an oversized line to ``\\n``.
+    """
+    chunks: List[str] = []
+    byte_count = 0
+    while True:
+        remaining = max_bytes + 1 - byte_count
+        chunk = stream.readline(min(65_536, remaining))
+        if not chunk:
+            if not chunks:
+                return None, False
+            return "".join(chunks), False
+        byte_count += len(chunk.encode("utf-8"))
+        if byte_count > max_bytes:
+            if not chunk.endswith("\n"):
+                while True:
+                    discard = stream.readline(65_536)
+                    if not discard or discard.endswith("\n"):
+                        break
+            return None, True
+        chunks.append(chunk)
+        if chunk.endswith("\n"):
+            return "".join(chunks), False
+
+
 def run_stdio_server(allow_mutating: bool = False, dry_run_only: bool = False) -> None:
     """Run standard I/O newline-delimited JSON-RPC loop."""
     if hasattr(sys.stdout, "reconfigure"):
@@ -1780,7 +1827,22 @@ def run_stdio_server(allow_mutating: bool = False, dry_run_only: bool = False) -
     if hasattr(sys.stdin, "reconfigure"):
         sys.stdin.reconfigure(encoding="utf-8")
 
-    for line in sys.stdin:
+    while True:
+        line, oversized = _read_bounded_line(sys.stdin, _MAX_RPC_LINE_BYTES)
+        if oversized:
+            err_resp = {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {
+                    "code": -32600,
+                    "message": f"Invalid Request: line exceeds {_MAX_RPC_LINE_BYTES} byte limit",
+                },
+            }
+            sys.stdout.write(json.dumps(err_resp) + "\n")
+            sys.stdout.flush()
+            continue
+        if line is None:
+            break
         trimmed = line.strip()
         if not trimmed:
             continue

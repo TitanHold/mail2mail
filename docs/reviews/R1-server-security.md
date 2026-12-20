@@ -46,7 +46,9 @@ exposure to the local user in the meantime.
 same network, such as shared office or café Wi-Fi.
 
 Fix: the server listens on `HOST`, default `127.0.0.1`. Setting `HOST` to another
-address still works and prints a warning that the log endpoints need no token.
+address still works, prints an `[INFO]` notice, and `logsAuth` automatically requires
+Bearer authentication for log and batch-queue endpoints (as well as when
+`MAIL2MAIL_REQUIRE_AUTH_FOR_LOGS=1` or the request `Host` header is non-loopback).
 Verified by starting the real entry point: it reported
 `listening on http://127.0.0.1:3998`.
 

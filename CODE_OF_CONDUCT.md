@@ -23,6 +23,10 @@ Examples of unacceptable behavior include:
 * Public or private harassment
 * Publishing others' private information (including sample email archives containing personal data) without explicit permission
 
+## Enforcement
+
+Instances of abusive, harassing, or otherwise unacceptable behavior may be reported to `conduct@titanhold.ca` (see `TitanHold/.github/CODE_OF_CONDUCT.md`). Do not report incidents via public GitHub issues.
+
 ## Attribution
 
 This Code of Conduct is adapted from the [Contributor Covenant](https://www.contributor-covenant.org), version 2.1.

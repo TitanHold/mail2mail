@@ -10,12 +10,14 @@ Babyl, MH, ZIP/TAR), post-conversion reconciliation, strict mode, and CLI exit c
 
 import base64
 import gzip
+import io
 import json
 import os
 import plistlib
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 import zipfile
@@ -196,6 +198,26 @@ class TestMailValidate(unittest.TestCase):
         self.assertFalse(m_strict["valid"])
         self.assertTrue(any(i["code"] == "MMDF_UNBALANCED_DELIMITERS" for i in m_strict["issues"]))
 
+    def test_maildir_exclamation_separator_flags_validated(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for sub in ("cur", "new", "tmp"):
+                os.makedirs(os.path.join(tmpdir, sub), exist_ok=True)
+            msg_bytes = _make_sample_eml(subject="Maildir Bang Separator")
+            # Use '!' separator (NTFS-safe alternative to ':' alongside ';') and '@' (invalid flag char, NTFS-safe)
+            bad_path = os.path.join(tmpdir, "cur", "1700000001.M123P1.host!2,S@")
+            with open(bad_path, "wb") as f:
+                f.write(msg_bytes)
+            r_strict = mail_validate.validate_mailbox(tmpdir, expected_format="maildir", strict=True)
+            self.assertFalse(r_strict["valid"])
+            self.assertTrue(any(i["code"] == "MAILDIR_INVALID_FLAG_CHAR" for i in r_strict["issues"]))
+
+            os.remove(bad_path)
+            good_path = os.path.join(tmpdir, "cur", "1700000002.M123P1.host!2,RS")
+            with open(good_path, "wb") as f:
+                f.write(msg_bytes)
+            r_good = mail_validate.validate_mailbox(tmpdir, expected_format="maildir", strict=True)
+            self.assertTrue(r_good["valid"], r_good["issues"])
+
     # ------------------------------------------------------------------
     # 2. Format Specification Violation Detection
     # ------------------------------------------------------------------
@@ -331,6 +353,63 @@ class TestMailValidate(unittest.TestCase):
                 rep_big = mail_validate.validate_mailbox(big_olm, expected_format="olm")
             self.assertFalse(rep_big["valid"])
             self.assertTrue(any(i["code"] == "ARCHIVE_SIZE_LIMIT" for i in rep_big["issues"]))
+
+    def test_archive_validation_bounds_zip_and_tar_decompression(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            def _fail_testzip(self):
+                raise AssertionError("unbounded ZipFile.testzip() must not be used for validation")
+
+            # ZIP: 8 MiB inflated member under a 1 MiB archive cap must be rejected
+            bomb_zip = os.path.join(tmpdir, "bomb.zip")
+            with zipfile.ZipFile(bomb_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                with zf.open("big.eml", "w", force_zip64=True) as entry:
+                    chunk = b"A" * (1024 * 1024)
+                    for _ in range(8):
+                        entry.write(chunk)
+            with mock.patch.object(zipfile.ZipFile, "testzip", _fail_testzip), \
+                 mock.patch.object(mail_validate, "MAX_ARCHIVE_ENTRY_BYTES", 8 * 1024 * 1024), \
+                 mock.patch.object(mail_validate, "MAX_ARCHIVE_TOTAL_BYTES", 1024 * 1024):
+                rep_zip = mail_validate.validate_mailbox(bomb_zip, expected_format="zip")
+            self.assertFalse(rep_zip["valid"])
+            self.assertIn("ARCHIVE_SIZE_LIMIT", [i["code"] for i in rep_zip["issues"]])
+
+            # OLM: oversized XML member rejected via the same bounded CRC pass
+            bomb_olm = os.path.join(tmpdir, "bomb.olm")
+            with zipfile.ZipFile(bomb_olm, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                with zf.open(
+                    "com.microsoft.__Messages/message_00001.xml", "w", force_zip64=True
+                ) as entry:
+                    entry.write(b"<email>" + b"A" * (1024 * 1024))
+            with mock.patch.object(zipfile.ZipFile, "testzip", _fail_testzip), \
+                 mock.patch.object(mail_validate, "MAX_ARCHIVE_ENTRY_BYTES", 64 * 1024):
+                rep_olm = mail_validate.validate_mailbox(bomb_olm, expected_format="olm")
+            self.assertFalse(rep_olm["valid"])
+            self.assertIn("ARCHIVE_SIZE_LIMIT", [i["code"] for i in rep_olm["issues"]])
+
+            # TAR.GZ bomb: container integrity scan is bounded by the archive budget
+            bomb_tar = os.path.join(tmpdir, "bomb.tar.gz")
+            with tarfile.open(bomb_tar, "w:gz") as tf:
+                ti = tarfile.TarInfo("Inbox/big.eml")
+                payload = b"B" * (4 * 1024 * 1024)
+                ti.size = len(payload)
+                tf.addfile(ti, io.BytesIO(payload))
+            with mock.patch.object(mail_validate, "MAX_ARCHIVE_TOTAL_BYTES", 512 * 1024):
+                rep_tar = mail_validate.validate_mailbox(bomb_tar, expected_format="tar")
+            self.assertFalse(rep_tar["valid"])
+            self.assertIn("ARCHIVE_SIZE_LIMIT", [i["code"] for i in rep_tar["issues"]])
+
+            # Valid compressed TAR still passes after the bounded rewrite
+            good_tar = os.path.join(tmpdir, "good.tar.gz")
+            with open(os.path.join(self.samples_dir, "eml", "standalone_message.eml"), "rb") as f:
+                eml_bytes = f.read()
+            with tarfile.open(good_tar, "w:gz") as tf:
+                ti = tarfile.TarInfo("Inbox/standalone_message.eml")
+                ti.size = len(eml_bytes)
+                tf.addfile(ti, io.BytesIO(eml_bytes))
+            rep_good = mail_validate.validate_mailbox(good_tar, expected_format="tar")
+            self.assertTrue(rep_good["valid"], rep_good["issues"])
 
     def test_emlx_validation_valid_and_truncated(self):
         with tempfile.TemporaryDirectory() as tmpdir:

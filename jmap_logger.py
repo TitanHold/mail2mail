@@ -210,6 +210,18 @@ def _atomic_write_json(path: str, data: Dict[str, Any]) -> None:
     _shared_atomic_write_json(path, data, prefix=".m2m_jmaplog_")
 
 
+def _open_private_text(path: str, mode: str, *, encoding: str = "utf-8", newline: Optional[str] = None):
+    """Open a telemetry log file with owner-only 0o600 permissions on POSIX."""
+    flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if "a" in mode else os.O_TRUNC)
+    fd = os.open(path, flags, 0o600)
+    if os.name == "posix":
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+    return os.fdopen(fd, mode, encoding=encoding, newline=newline)
+
+
 class JmapOperationLogger:
     """
     Thread-safe structured JSONL logger dedicated to JMAP sync operations.
@@ -271,7 +283,7 @@ class JmapOperationLogger:
             parent = os.path.dirname(self.log_file)
             if parent:
                 os.makedirs(parent, exist_ok=True)
-            self._fh = open(self.log_file, "a", encoding="utf-8")
+            self._fh = _open_private_text(self.log_file, "a", encoding="utf-8")
 
     def register_secret(self, secret: Optional[str]) -> None:
         """Register a sensitive token string so it is redacted from every logged field."""
