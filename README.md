@@ -561,7 +561,7 @@ Detailed technical documentation mapping IETF RFCs and Microsoft Open Specificat
 
 `mail2mail` is built on a rich foundation of open-source projects, community fork contributions, and collaborative AI pair-programming:
 - **Project Maintainers**: TitanHold / mail2mail Maintainers ([@adpaolucci](https://github.com/adpaolucci)) — [`TitanHold/mail2mail`](https://github.com/TitanHold/mail2mail)
-- **AI Collaborators**: Argon 4 (Anthropic) & Antigravity (Google DeepMind)
+- **AI Collaborators**: Claude (Anthropic) & Antigravity (Google DeepMind)
 - **Original Upstream Origin**: Rick Madson ([@madsonrick](https://github.com/madsonrick/mbox-to-pst-toolkit))
 - **Community Fork Contributors**: [@gbordier](https://github.com/gbordier), [@HTCGS](https://github.com/HTCGS), [@enthusedamateur](https://github.com/enthusedamateur), [@dianlight](https://github.com/dianlight), [@icmaa](https://github.com/icmaa), [@Erzmaster](https://github.com/Erzmaster), [@ITKKDF](https://github.com/ITKKDF)
 - **Related Prior Art**: `3en5` ([KALIT/Natanor IT Services](https://github.com/3en5/EML-to-PST)), `SSDECT` ([@ssdect](https://github.com/ssdect/eml-to-pst)), and `MimeKit`/`MsgKit`

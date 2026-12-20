@@ -170,6 +170,8 @@ class TestMailValidate(unittest.TestCase):
             ("takeout/sample_google_takeout.zip", "ZIP", 3),
         ]
         for rel_path, expected_fmt, expected_msgs in cases:
+            if expected_fmt == "PST" and sys.platform == "win32" and os.environ.get("GUAP_ENABLE_OUTLOOK_COM") != "1":
+                continue
             full_path = os.path.join(self.samples_dir, rel_path)
             report = mail_validate.validate_mailbox(full_path, expected_format=expected_fmt)
             self.assertTrue(report["valid"], f"Expected {rel_path} valid, got issues: {report['issues']}")
@@ -251,6 +253,10 @@ class TestMailValidate(unittest.TestCase):
             self.assertFalse(rep3["valid"])
             self.assertTrue(any(i["code"] == "CORRUPT_BASE64_PAYLOAD" for i in rep3["issues"]))
 
+    @unittest.skipIf(
+        sys.platform == "win32" and os.environ.get("GUAP_ENABLE_OUTLOOK_COM") != "1",
+        "Set GUAP_ENABLE_OUTLOOK_COM=1 on Windows to run classic Outlook COM PST validation",
+    )
     def test_pst_binary_header_validation_valid_and_corrupt(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             good_pst = os.path.join(tmpdir, "good.pst")

@@ -15,7 +15,7 @@ Every contributor, source repository, community fork author, and AI model that c
 
 ## 2. AI Engineering Collaborators
 
-### **Argon 4** (Anthropic)
+### **Claude** (Anthropic)
 - **Role**: *Predecessor AI Engineering Assistant*
 - **Contributions**:
   - Authored the initial architectural foundation and modular design of `mail2mail`.
