@@ -465,6 +465,36 @@ class TestMailFormats(unittest.TestCase):
         self.assertEqual(parts["logo.png"].get_content_type(), "image/png")
         self.assertEqual(parts["logo.png"]["Content-ID"], "<logo123>")
 
+    def test_win_long_path_handles_forward_slash_verbatim_and_device_prefixes(self):
+        from unittest import mock
+
+        with mock.patch.object(mail_formats.os, "name", "nt"):
+            long_fwd = "//?/C:/" + ("a" * 245) + ".txt"
+            self.assertEqual(
+                mail_formats.win_long_path(long_fwd),
+                "\\\\?\\C:\\" + ("a" * 245) + ".txt",
+            )
+            self.assertEqual(
+                mail_formats.win_long_path("//?/C:/short/file.txt"),
+                "\\\\?\\C:\\short\\file.txt",
+            )
+            self.assertEqual(
+                mail_formats.win_long_path("//?/UNC/filesrv/share/" + ("b" * 245) + ".txt"),
+                "\\\\?\\UNC\\filesrv\\share\\" + ("b" * 245) + ".txt",
+            )
+            self.assertEqual(
+                mail_formats.win_long_path("//./Z:/device/path.txt"),
+                "\\\\.\\Z:\\device\\path.txt",
+            )
+            self.assertEqual(
+                mail_formats.win_long_path("\\\\?\\C:\\already\\verbatim.txt"),
+                "\\\\?\\C:\\already\\verbatim.txt",
+            )
+            self.assertEqual(
+                mail_formats.win_long_path("\\\\.\\COM1"),
+                "\\\\.\\COM1",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
