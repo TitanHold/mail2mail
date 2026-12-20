@@ -299,8 +299,10 @@ def win_long_path(path: str) -> str:
     """Prefix Windows paths with \\\\?\\ when approaching MAX_PATH (260 chars)."""
     if os.name != "nt" or not path:
         return path
-    if path.startswith("\\\\?\\"):
+    if path.startswith("\\\\?\\") or path.startswith("\\\\.\\"):
         return path
+    if path.startswith("//?/") or path.startswith("//./"):
+        return path.replace("/", "\\")
     abs_p = os.path.abspath(path)
     if len(abs_p) >= 240:
         if abs_p.startswith("\\\\"):
