@@ -188,6 +188,8 @@ class TestBatchQueueCsvExport(unittest.TestCase):
         self.assertEqual(classify_batch_task_status("queued"), "running")
         self.assertEqual(classify_batch_task_status("succeeded"), "completed")
         self.assertEqual(classify_batch_task_status("skipped_completed"), "completed")
+        self.assertEqual(classify_batch_task_status("partial"), "partial")
+        self.assertEqual(classify_batch_task_status(" PARTIAL "), "partial")
         self.assertEqual(classify_batch_task_status("failed"), "failed")
         self.assertEqual(classify_batch_task_status("aborted"), "failed")
         self.assertEqual(classify_batch_task_status("interrupted"), "failed")
@@ -268,6 +270,25 @@ class TestBatchQueueCsvExport(unittest.TestCase):
             self.assertEqual(mem_rows[0]["source"], "'+source.mbox")
             self.assertEqual(mem_rows[0]["error"], "'@BAD_ERROR")
             self.assertEqual(mem_rows[0]["target_format"], "mbox")
+
+    def test_partial_status_filter(self) -> None:
+        jobs = [
+            {"id": "j-run", "source": "a.mbox", "target": "a", "status": "running"},
+            {"id": "j-part", "source": "b.mbox", "target": "b", "status": "partial"},
+            {"id": "j-ok", "source": "c.mbox", "target": "c", "status": "succeeded"},
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for filt, expected_ids in (
+                ("partial", ["j-part"]),
+                ("running", ["j-run"]),
+                ("completed", ["j-ok"]),
+            ):
+                out_csv = os.path.join(tmpdir, f"filter_{filt}.csv")
+                summary = export_batch_report_dict_to_csv(jobs, out_csv, status=filt)
+                self.assertEqual(summary["rows_exported"], 1)
+                _, rows = _read_csv_file(out_csv)
+                self.assertEqual([r["job_id"] for r in rows], expected_ids)
+                self.assertEqual(rows[0]["status"], filt)
 
 
 class TestCliExportCommands(unittest.TestCase):

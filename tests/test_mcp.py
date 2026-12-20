@@ -1712,15 +1712,36 @@ class TestMail2Mcp(unittest.TestCase):
             self.assertEqual(replay_a["error"]["code"], -32003)
             self.assertTrue(os.path.isdir(conv_dest))
 
-            # Oversized (> 4 MiB) snapshot file rejected with -32003
-            big_id = "rb-oversized-1"
-            big_path = os.path.join(rb_dir, f"{big_id}.rollback.json")
-            with open(big_path, "wb") as f:
-                f.write(b" " * (mail2mcp._MAX_ROLLBACK_SNAPSHOT_BYTES + 64))
-            big_resp = mail2mcp.handle_jsonrpc(
+            # Receipt limit (10 MiB) is decoupled from raw inline backup cap (4 MiB)
+            self.assertEqual(mail2mcp._MAX_INLINE_BACKUP_BYTES, 4 * 1024 * 1024)
+            self.assertEqual(mail2mcp._MAX_ROLLBACK_RECEIPT_BYTES, 10 * 1024 * 1024)
+
+            # A valid receipt between 4 MiB and 10 MiB is accepted (not rejected for size)
+            mid_id = "rb-midsize-1"
+            mid_snap = dict(live_snap, snapshot_id=mid_id, restore_hint="x" * (4 * 1024 * 1024 + 128 * 1024))
+            mail2mcp._persist_rollback_snapshot(rb_dir, mid_snap)
+            self.assertGreater(os.path.getsize(os.path.join(rb_dir, f"{mid_id}.rollback.json")), mail2mcp._MAX_INLINE_BACKUP_BYTES)
+            mid_resp = mail2mcp.handle_jsonrpc(
                 {
                     "jsonrpc": "2.0",
                     "id": 1208,
+                    "method": "guap/rollback",
+                    "params": {"snapshot": mid_snap, "dry_run": True},
+                },
+                allow_mutating=True,
+                rollback_dir=rb_dir,
+            )
+            self.assertEqual(mid_resp["result"]["structuredContent"]["status"], "dry_run")
+
+            # Oversized (> 10 MiB) receipt file rejected with -32003
+            big_id = "rb-oversized-1"
+            big_path = os.path.join(rb_dir, f"{big_id}.rollback.json")
+            with open(big_path, "wb") as f:
+                f.write(b" " * (mail2mcp._MAX_ROLLBACK_RECEIPT_BYTES + 64))
+            big_resp = mail2mcp.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1212,
                     "method": "guap/rollback",
                     "params": {"snapshot": dict(live_snap, snapshot_id=big_id), "confirm_destructive": True},
                 },
@@ -1728,6 +1749,7 @@ class TestMail2Mcp(unittest.TestCase):
                 rollback_dir=rb_dir,
             )
             self.assertEqual(big_resp["error"]["code"], -32003)
+            self.assertIn("size limit", big_resp["error"]["message"])
 
             # Atomic persist cleans temp file if os.replace fails
             tmp_test_snap = dict(live_snap, snapshot_id="rb-cleanup-1")

@@ -15,8 +15,10 @@ used across all mail2mail CLI commands (eml, mbox, pst, jmap, batch, validate, d
 from __future__ import annotations
 
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import errno
 import json
 import math
 import os
@@ -26,7 +28,7 @@ import tempfile
 import threading
 import time
 import zipfile
-from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, TextIO, Tuple
+from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Sequence, TextIO, Tuple
 
 from mail_formats import win_long_path
 
@@ -50,7 +52,10 @@ _MAX_ESTIMATE_WALK_FILES = 250_000
 
 HISTORY_SCHEMA_VERSION = "1.0"
 MAX_HISTORY_SAMPLES_PER_OP = 30
+MAX_HISTORY_PROFILES = 256
+MAX_OPERATION_KEY_LEN = 128
 MAX_HISTORY_FILE_BYTES = 2 * 1024 * 1024
+_HISTORY_LOCK_TIMEOUT_SEC = 5.0
 ENV_HISTORY_PATH = "MAIL2MAIL_THROUGHPUT_HISTORY"
 _DISABLED_ENV_VALUES = {"off", "none", "false", "0", "disabled"}
 
@@ -310,6 +315,149 @@ def default_history_path() -> Optional[str]:
     return os.path.join(home, ".mail2mail", "throughput_history.json")
 
 
+def _parse_utc_epoch(value: Any) -> float:
+    """Parse an ISO-8601 UTC timestamp string into epoch seconds (0.0 if missing/invalid)."""
+    if not isinstance(value, str) or not value.strip():
+        return 0.0
+    text = value.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return 0.0
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _profile_sort_key(entry: Dict[str, Any], idx: int) -> Tuple[float, int]:
+    """Order profiles oldest-first by updated_at_utc, last sample timestamp, then dict position."""
+    ts = _parse_utc_epoch(entry.get("updated_at_utc"))
+    if ts == 0.0:
+        samples = entry.get("recent_samples")
+        if isinstance(samples, list) and samples and isinstance(samples[-1], dict):
+            ts = _parse_utc_epoch(samples[-1].get("recorded_at_utc"))
+    return (ts, idx)
+
+
+@contextmanager
+def _history_file_lock(
+    history_path: str,
+    timeout_sec: float = _HISTORY_LOCK_TIMEOUT_SEC,
+) -> Iterator[str]:
+    """Acquire a bounded cross-process advisory exclusive lock on ``<history_path>.lock``.
+
+    Yields ``"acquired"`` when the OS lock is held, ``"unavailable"`` when locking is
+    unsupported/inaccessible on this platform or filesystem, or ``"timeout"`` when
+    contention or a symlinked lock file prevents acquiring the lock safely.
+    The lock file itself is never deleted so concurrent waiters keep sharing one inode.
+    """
+    lock_path = os.path.abspath(history_path) + ".lock"
+    parent = os.path.dirname(lock_path)
+    parent_lp = win_long_path(parent) if parent else "."
+    lock_lp = win_long_path(lock_path)
+    fd: Optional[int] = None
+    fh = None
+    locked = False
+    try:
+        if parent:
+            os.makedirs(parent_lp, exist_ok=True)
+        flags = os.O_CREAT | os.O_RDWR
+        if os.name == "posix" and hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(lock_lp, flags, 0o600)
+        if os.name == "posix":
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+        fh = os.fdopen(fd, "a+", encoding="utf-8", newline="\n")
+        fd = None
+    except OSError as exc:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if exc.errno == getattr(errno, "ELOOP", None):
+            yield "timeout"
+            return
+        yield "unavailable"
+        return
+
+    try:
+        deadline = time.monotonic() + max(0.0, float(timeout_sec))
+        unsupported_errnos = (
+            errno.ENOSYS,
+            errno.ENOLCK,
+            errno.EINVAL,
+            getattr(errno, "EOPNOTSUPP", None),
+        )
+        if os.name == "nt":
+            try:
+                import msvcrt
+            except ImportError:
+                state = "unavailable"
+            else:
+                while True:
+                    try:
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                        locked = True
+                        state = "acquired"
+                        break
+                    except OSError as exc:
+                        if exc.errno in unsupported_errnos:
+                            state = "unavailable"
+                            break
+                        if time.monotonic() >= deadline:
+                            state = "timeout"
+                            break
+                        time.sleep(0.01)
+        else:
+            try:
+                import fcntl
+            except ImportError:
+                state = "unavailable"
+            else:
+                while True:
+                    try:
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        locked = True
+                        state = "acquired"
+                        break
+                    except OSError as exc:
+                        if exc.errno in (errno.EACCES, errno.EAGAIN):
+                            if time.monotonic() >= deadline:
+                                state = "timeout"
+                                break
+                            time.sleep(0.01)
+                            continue
+                        state = "unavailable"
+                        break
+        yield state
+    finally:
+        if locked and fh is not None:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        if fh is not None:
+            try:
+                fh.close()
+            except OSError:
+                pass
+
+
 class ThroughputHistoryStore:
     """
     Thread-safe, atomic local store of historical transfer throughput per CLI operation.
@@ -326,6 +474,7 @@ class ThroughputHistoryStore:
         self.enabled: bool = bool(enabled)
         self._lock = threading.Lock()
         self._profiles: Dict[str, Dict[str, Any]] = {}
+        self._persist_blocked: bool = False
         if self.enabled and self.path:
             self._load_locked()
 
@@ -341,49 +490,104 @@ class ThroughputHistoryStore:
         resolved = default_history_path()
         return cls(path=resolved, enabled=(resolved is not None))
 
-    def _load_locked(self) -> None:
-        if not self.path:
+    def _evict_profiles_locked(self, max_profiles: int = MAX_HISTORY_PROFILES) -> None:
+        if len(self._profiles) <= max_profiles:
             return
+        if max_profiles <= 0:
+            self._profiles.clear()
+            return
+        ranked = [
+            (_profile_sort_key(entry, idx), key)
+            for idx, (key, entry) in enumerate(self._profiles.items())
+        ]
+        ranked.sort(key=lambda item: item[0])
+        drop_keys = {key for _, key in ranked[: len(ranked) - max_profiles]}
+        self._profiles = {k: v for k, v in self._profiles.items() if k not in drop_keys}
+
+    def _load_locked(self) -> bool:
+        self._persist_blocked = False
+        if not self.path:
+            return True
         lp = win_long_path(self.path)
         if not os.path.isfile(lp):
-            return
+            return True
         try:
             if os.path.getsize(lp) > MAX_HISTORY_FILE_BYTES:
-                return
+                self._profiles = {}
+                self._persist_blocked = True
+                return False
             with open(lp, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            if isinstance(data, dict) and isinstance(data.get("profiles"), dict):
-                loaded: Dict[str, Dict[str, Any]] = {}
-                for k, v in data["profiles"].items():
-                    if isinstance(k, str) and isinstance(v, dict):
-                        loaded[k] = v
-                self._profiles = loaded
         except Exception:
             self._profiles = {}
+            self._persist_blocked = True
+            return False
+
+        if not isinstance(data, dict) or not isinstance(data.get("profiles"), dict):
+            self._profiles = {}
+            self._persist_blocked = True
+            return False
+
+        loaded: Dict[str, Dict[str, Any]] = {}
+        for raw_k, raw_v in data["profiles"].items():
+            if not isinstance(raw_k, str) or not isinstance(raw_v, dict):
+                continue
+            k = self._normalize_key(raw_k)
+            if not k:
+                continue
+            entry = dict(raw_v)
+            samples = entry.get("recent_samples")
+            if isinstance(samples, list):
+                entry["recent_samples"] = samples[-MAX_HISTORY_SAMPLES_PER_OP:]
+            else:
+                entry["recent_samples"] = []
+            loaded.pop(k, None)
+            loaded[k] = entry
+        self._profiles = loaded
+        self._evict_profiles_locked()
+        return True
 
     def _save_locked(self) -> None:
-        if not self.enabled or not self.path:
+        if not self.enabled or not self.path or self._persist_blocked:
             return
+        self._evict_profiles_locked()
         payload = {
             "version": HISTORY_SCHEMA_VERSION,
             "updated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "profiles": self._profiles,
         }
         try:
+            serialized = json.dumps(payload, indent=2) + "\n"
+            encoded_len = len(serialized.encode("utf-8"))
+            while encoded_len > MAX_HISTORY_FILE_BYTES and len(self._profiles) > 1:
+                target_count = max(1, len(self._profiles) - max(1, len(self._profiles) // 4))
+                self._evict_profiles_locked(target_count)
+                payload["profiles"] = self._profiles
+                serialized = json.dumps(payload, indent=2) + "\n"
+                encoded_len = len(serialized.encode("utf-8"))
+            if encoded_len > MAX_HISTORY_FILE_BYTES:
+                return
+
             parent = os.path.dirname(os.path.abspath(self.path))
+            parent_lp = win_long_path(parent) if parent else "."
+            dest_lp = win_long_path(self.path)
             if parent:
-                os.makedirs(win_long_path(parent), exist_ok=True)
-            fd, tmp_path = tempfile.mkstemp(prefix=".m2m_eta_", suffix=".tmp", dir=parent or ".")
+                os.makedirs(parent_lp, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(prefix=".m2m_eta_", suffix=".tmp", dir=parent_lp)
+            tmp_lp = win_long_path(tmp_path)
             try:
-                with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    json.dump(payload, f, indent=2)
-                    f.write("\n")
+                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(serialized)
                     f.flush()
-                os.replace(tmp_path, self.path)
+                    try:
+                        os.fsync(f.fileno())
+                    except OSError:
+                        pass
+                os.replace(tmp_lp, dest_lp)
             except Exception:
                 try:
-                    if os.path.exists(tmp_path):
-                        os.remove(tmp_path)
+                    if os.path.exists(tmp_lp):
+                        os.remove(tmp_lp)
                 except OSError:
                     pass
         except Exception:
@@ -391,7 +595,10 @@ class ThroughputHistoryStore:
             pass
 
     def _normalize_key(self, operation_key: str) -> str:
-        return (operation_key or "").strip().lower()
+        key = (operation_key or "").strip().lower()
+        if not key or len(key) > MAX_OPERATION_KEY_LEN:
+            return ""
+        return key
 
     def get_profile(self, operation_key: str) -> Optional[ThroughputProfile]:
         """
@@ -460,11 +667,8 @@ class ThroughputHistoryStore:
         raw_byte_rate = (bytes_i / duration_sec) if bytes_i > 0 else None
         raw_bpi = (bytes_i / items_i) if (items_i > 0 and bytes_i > 0) else None
 
-        with self._lock:
-            # Reload latest from disk before merging to reduce cross-process clobbering
-            if self.path:
-                self._load_locked()
-
+        def _apply_run_locked() -> None:
+            now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             entry = self._profiles.get(key)
             if not isinstance(entry, dict):
                 entry = {
@@ -517,19 +721,33 @@ class ThroughputHistoryStore:
             )
 
             entry["runs"] = prev_runs + 1
+            entry["updated_at_utc"] = now_iso
             samples.append({
                 "items": items_i,
                 "bytes": bytes_i,
                 "duration_sec": round(duration_sec, 4),
                 "item_rate": round(raw_item_rate, 4) if raw_item_rate is not None else None,
                 "byte_rate": round(raw_byte_rate, 2) if raw_byte_rate is not None else None,
-                "recorded_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "recorded_at_utc": now_iso,
             })
             if len(samples) > MAX_HISTORY_SAMPLES_PER_OP:
                 samples = samples[-MAX_HISTORY_SAMPLES_PER_OP:]
             entry["recent_samples"] = samples
+            self._profiles.pop(key, None)
             self._profiles[key] = entry
-            self._save_locked()
+            self._evict_profiles_locked()
+
+        with self._lock:
+            if self.path:
+                with _history_file_lock(self.path) as lock_state:
+                    if lock_state == "timeout":
+                        return None
+                    if not self._load_locked():
+                        return None
+                    _apply_run_locked()
+                    self._save_locked()
+            else:
+                _apply_run_locked()
 
         return self.get_profile(key)
 

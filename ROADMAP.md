@@ -108,18 +108,19 @@ worked one per pull request, by people or by scheduled Claude runs.
   batch exit code and `--resume` should treat them like F5 does. Finding 10. PR #35.
 - [x] R4 Review `mail_csv_export.py` and `jmap_logger.py`: formula injection,
   personal data in logs, file permissions. See `docs/reviews/R4-csv-and-jmap-logging.md`.
-- [ ] R4a `jmap_logger._open_private_text()`: pass `os.O_NOFOLLOW` on POSIX so a
+- [x] R4a `jmap_logger._open_private_text()`: pass `os.O_NOFOLLOW` on POSIX so a
   pre-created symlink at `log_file` cannot be followed and chmod'd. See
   `docs/reviews/R4-csv-and-jmap-logging.md` finding 2.
-- [ ] R4b Decide how `mail_csv_export.classify_batch_task_status()` should classify
-  `"partial"` batch jobs (currently mapped to `"running"`). See
+- [x] R4b Decide how `mail_csv_export.classify_batch_task_status()` should classify
+  `"partial"` batch jobs (now mapped to `"partial"` to match R3e, with `"partial"`
+  added to `VALID_BATCH_STATUS_FILTERS` and the MCP `status` enum). See
   `docs/reviews/R4-csv-and-jmap-logging.md` finding 4.
 - [x] R5 Review `mail_progress.py`: ETA history file growth and concurrent
   writers. See `docs/reviews/R5-progress-eta.md`.
-- [ ] R5a `ThroughputHistoryStore.record_run()`: add a cross-process file lock so
+- [x] R5a `ThroughputHistoryStore.record_run()`: add a cross-process file lock so
   concurrent CLI processes do not lose each other's updates. See
   `docs/reviews/R5-progress-eta.md` finding 1.
-- [ ] R5b `ThroughputHistoryStore`: cap distinct `operation_key` entries / key
+- [x] R5b `ThroughputHistoryStore`: cap distinct `operation_key` entries / key
   length and avoid silently overwriting history when the file exceeds
   `MAX_HISTORY_FILE_BYTES`. See `docs/reviews/R5-progress-eta.md` finding 2.
 - [ ] R6 Report on the TypeScript dashboard (`src/`) to inform O5. Report only.

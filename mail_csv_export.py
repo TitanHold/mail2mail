@@ -24,7 +24,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from mail_io_utils import csv_formula_safe_str
 
 VALID_LOG_LEVELS = ("DEBUG", "INFO", "WARN", "ERROR")
-VALID_BATCH_STATUS_FILTERS = ("all", "running", "completed", "failed")
+VALID_BATCH_STATUS_FILTERS = ("all", "running", "completed", "partial", "failed")
 VALID_BATCH_FORMATS = ("all", "eml", "mbox", "pst")
 
 JMAP_LOG_CSV_COLUMNS: Tuple[str, ...] = (
@@ -460,10 +460,12 @@ def export_jmap_log_to_csv(
 
 
 def classify_batch_task_status(raw_status: Any) -> str:
-    """Classify a raw batch job status into 'running', 'completed', or 'failed'."""
+    """Classify a raw batch job status into 'running', 'completed', 'partial', or 'failed'."""
     norm = str(raw_status or "").strip().lower()
     if norm in ("failed", "fail", "error", "aborted", "interrupted", "cancelled", "canceled", "timeout"):
         return "failed"
+    if norm == "partial":
+        return "partial"
     if norm in ("succeeded", "success", "completed", "complete", "done", "passed", "skipped", "skipped_completed"):
         return "completed"
     return "running"

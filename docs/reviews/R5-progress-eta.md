@@ -8,12 +8,12 @@ concurrent writers (plus atomic write hygiene and NTFS safety).
 
 | ID | Finding | Severity | Status |
 | --- | --- | --- | --- |
-| 1 | `record_run()` has no cross-process file lock; concurrent CLI processes can lose each other's updates | Medium | Open (R5a) |
-| 2 | No cap on distinct `operation_key` entries or key length; exceeding `MAX_HISTORY_FILE_BYTES` (2 MiB) leaves stale/empty state that overwrites the file on next save | Medium | Open (R5b) |
-| 3 | `_save_locked()` calls `f.flush()` without `os.fsync(f.fileno())` | Low | Open (note) |
-| 4 | `_save_locked()` wraps `parent` with `win_long_path()` for `os.makedirs()`, but passes raw paths to `tempfile.mkstemp()` and `os.replace()`; transient Windows `PermissionError` is silently dropped | Low | Open (note) |
-| 5 | `_load_locked()` accepts arbitrarily long `recent_samples` lists and silently ignores parse/IO errors | Low | Open (note) |
-| 6 | `_save_locked()` opens temp files without `newline="\n"`, writing CRLF on Windows | Low | Open (note) |
+| 1 | `record_run()` has no cross-process file lock; concurrent CLI processes can lose each other's updates | Medium | Fixed (R5a) |
+| 2 | No cap on distinct `operation_key` entries or key length; exceeding `MAX_HISTORY_FILE_BYTES` (2 MiB) leaves stale/empty state that overwrites the file on next save | Medium | Fixed (R5b) |
+| 3 | `_save_locked()` calls `f.flush()` without `os.fsync(f.fileno())` | Low | Fixed (R5b) |
+| 4 | `_save_locked()` wraps `parent` with `win_long_path()` for `os.makedirs()`, but passes raw paths to `tempfile.mkstemp()` and `os.replace()`; transient Windows `PermissionError` is silently dropped | Low | Fixed (R5b: `win_long_path`; best-effort swallow kept) |
+| 5 | `_load_locked()` accepts arbitrarily long `recent_samples` lists and silently ignores parse/IO errors | Low | Fixed (R5b: trims samples; refuses overwrite on error) |
+| 6 | `_save_locked()` opens temp files without `newline="\n"`, writing CRLF on Windows | Low | Fixed (R5b) |
 
 ## What works well
 
