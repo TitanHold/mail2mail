@@ -442,5 +442,39 @@ class TestJmapOperationLogger(unittest.TestCase):
             self.assertEqual(summary["sync_progress"]["eta_ms"], 0.0)
 
 
+
+    def test_concurrent_register_secret_with_url_logging(self) -> None:
+        log_path = os.path.join(self.temp_dir, "concurrent_secrets.jsonl")
+        errors: list[Exception] = []
+        with JmapOperationLogger(log_file=log_path) as jlog:
+            def registrar() -> None:
+                try:
+                    for i in range(200):
+                        jlog.register_secret(f"secret-token-{i:04d}")
+                except Exception as exc:
+                    errors.append(exc)
+
+            def logger_worker() -> None:
+                try:
+                    for i in range(200):
+                        jlog.log_api_call(
+                            "POST",
+                            f"https://api.fastmail.com/jmap/api?token=secret-token-{i:04d}",
+                            1.0,
+                            ok=True,
+                            http_status=200,
+                        )
+                except Exception as exc:
+                    errors.append(exc)
+
+            t1 = threading.Thread(target=registrar)
+            t2 = threading.Thread(target=logger_worker)
+            t1.start()
+            t2.start()
+            t1.join()
+            t2.join()
+        self.assertEqual(errors, [])
+
+
 if __name__ == "__main__":
     unittest.main()
