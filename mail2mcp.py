@@ -759,7 +759,7 @@ def get_tools_manifest() -> List[Dict[str, Any]]:
                     },
                     "status": {
                         "type": "string",
-                        "enum": ["all", "running", "completed", "failed"],
+                        "enum": ["all", "running", "completed", "partial", "failed"],
                         "description": "Optional task status filter (batch_queue only)",
                     },
                     "target_format": {
@@ -791,7 +791,7 @@ _SNAPSHOT_LOCK = threading.Lock()
 _MAX_ISSUED_SNAPSHOTS = 1024
 _ISSUED_SNAPSHOTS: OrderedDict[str, Tuple[Dict[str, Any], bool]] = OrderedDict()
 _MAX_INLINE_BACKUP_BYTES = 4 * 1024 * 1024
-_MAX_ROLLBACK_SNAPSHOT_BYTES = _MAX_INLINE_BACKUP_BYTES
+_MAX_ROLLBACK_RECEIPT_BYTES = 10 * 1024 * 1024
 _SNAPSHOT_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _ROLLBACK_ACTIONS = (
     "mail2mail_convert",
@@ -909,7 +909,7 @@ def _read_and_verify_persisted_snapshot(
 
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
         return None, "SAFETY REFUSAL: persisted rollback snapshot must be a regular non-symlink file"
-    if st.st_size > _MAX_ROLLBACK_SNAPSHOT_BYTES:
+    if st.st_size > _MAX_ROLLBACK_RECEIPT_BYTES:
         return None, "SAFETY REFUSAL: persisted rollback snapshot exceeds size limit"
 
     open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
@@ -925,13 +925,13 @@ def _read_and_verify_persisted_snapshot(
             fst = os.fstat(fh.fileno())
             if not stat.S_ISREG(fst.st_mode):
                 return None, "SAFETY REFUSAL: persisted rollback snapshot must be a regular non-symlink file"
-            if fst.st_size > _MAX_ROLLBACK_SNAPSHOT_BYTES:
+            if fst.st_size > _MAX_ROLLBACK_RECEIPT_BYTES:
                 return None, "SAFETY REFUSAL: persisted rollback snapshot exceeds size limit"
-            raw = fh.read(_MAX_ROLLBACK_SNAPSHOT_BYTES + 1)
+            raw = fh.read(_MAX_ROLLBACK_RECEIPT_BYTES + 1)
     except OSError:
         return None, "SAFETY REFUSAL: unable to read persisted rollback snapshot"
 
-    if len(raw) > _MAX_ROLLBACK_SNAPSHOT_BYTES:
+    if len(raw) > _MAX_ROLLBACK_RECEIPT_BYTES:
         return None, "SAFETY REFUSAL: persisted rollback snapshot exceeds size limit"
 
     try:

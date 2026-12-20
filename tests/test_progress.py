@@ -514,6 +514,237 @@ class TestThroughputHistoryStore(unittest.TestCase):
             self.assertEqual(prof.runs, 20)
             self.assertAlmostEqual(prof.ewma_item_rate, 100.0, places=1)
 
+    def test_cross_process_concurrent_recording(self):
+        with tempfile.TemporaryDirectory() as td:
+            hist_path = os.path.join(td, "multiprocess_history.json")
+            ready_dir = os.path.join(td, "ready")
+            go_file = os.path.join(td, "go")
+            os.makedirs(ready_dir)
+            worker_code = "\n".join([
+                "import os, sys, time",
+                f"sys.path.insert(0, {PROJECT_ROOT!r})",
+                "from mail_progress import ThroughputHistoryStore",
+                "wid, hist_path, ready_dir, go_file, count = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])",
+                "open(os.path.join(ready_dir, wid), 'w', encoding='utf-8').close()",
+                "deadline = time.monotonic() + 10.0",
+                "while not os.path.exists(go_file) and time.monotonic() < deadline:",
+                "    time.sleep(0.005)",
+                "store = ThroughputHistoryStore(path=hist_path, enabled=True)",
+                "for _ in range(count):",
+                "    prof = store.record_run('eml', items=100, bytes_done=10000, duration_sec=1.0)",
+                "    assert prof is not None",
+            ])
+            runs_each = 15
+            procs = [
+                subprocess.Popen(
+                    [sys.executable, "-c", worker_code, f"w{i}", hist_path, ready_dir, go_file, str(runs_each)],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                for i in range(2)
+            ]
+            wait_deadline = time.monotonic() + 10.0
+            while len(os.listdir(ready_dir)) < 2 and time.monotonic() < wait_deadline:
+                time.sleep(0.01)
+            with open(go_file, "w", encoding="utf-8") as fh:
+                fh.write("go\n")
+
+            for p in procs:
+                out, err = p.communicate(timeout=30)
+                self.assertEqual(p.returncode, 0, msg=err or out)
+
+            reloaded = ThroughputHistoryStore(path=hist_path, enabled=True)
+            prof = reloaded.get_profile("eml")
+            self.assertIsNotNone(prof)
+            self.assertEqual(prof.runs, runs_each * 2)
+            self.assertTrue(os.path.isfile(hist_path + ".lock"))
+
+    def test_history_lock_timeout_and_unavailable_graceful(self):
+        from contextlib import contextmanager
+
+        with tempfile.TemporaryDirectory() as td:
+            hist_path = os.path.join(td, "locked_history.json")
+            store = ThroughputHistoryStore(path=hist_path, enabled=True)
+            store.record_run("eml", items=100, bytes_done=1000, duration_sec=1.0)
+            before = open(hist_path, "rb").read()
+
+            @contextmanager
+            def fake_timeout(_path, _timeout=5.0):
+                yield "timeout"
+
+            with mock.patch.object(mail_progress, "_history_file_lock", fake_timeout):
+                self.assertIsNone(store.record_run("eml", items=50, bytes_done=500, duration_sec=1.0))
+            self.assertEqual(open(hist_path, "rb").read(), before)
+
+            @contextmanager
+            def fake_unavailable(_path, _timeout=5.0):
+                yield "unavailable"
+
+            with mock.patch.object(mail_progress, "_history_file_lock", fake_unavailable):
+                prof = store.record_run("eml", items=100, bytes_done=1000, duration_sec=1.0)
+            self.assertIsNotNone(prof)
+            self.assertEqual(prof.runs, 2)
+
+            if os.name == "posix":
+                import fcntl
+
+                lock_path = hist_path + ".lock"
+                with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    try:
+                        with mail_progress._history_file_lock(hist_path, timeout_sec=0.05) as state:
+                            self.assertEqual(state, "timeout")
+                    finally:
+                        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+    def test_profile_count_cap_evicts_oldest_and_lru(self):
+        with tempfile.TemporaryDirectory() as td:
+            hist_path = os.path.join(td, "capped_profiles.json")
+            profiles = {}
+            for i in range(mail_progress.MAX_HISTORY_PROFILES):
+                ts = "2020-01-01T00:00:00Z" if i == 5 else f"2026-01-01T00:{i // 60:02d}:{i % 60:02d}Z"
+                profiles[f"op-{i:03d}"] = {
+                    "runs": 1,
+                    "ewma_item_rate": 10.0,
+                    "ewma_byte_rate": 100.0,
+                    "avg_bytes_per_item": 10.0,
+                    "avg_duration_sec": 1.0,
+                    "updated_at_utc": ts,
+                    "recent_samples": [{"recorded_at_utc": ts, "item_rate": 10.0}],
+                }
+            with open(hist_path, "w", encoding="utf-8", newline="\n") as fh:
+                json.dump({"version": "1.0", "profiles": profiles}, fh)
+
+            store = ThroughputHistoryStore(path=hist_path, enabled=True)
+            # Adding one new key must evict op-005 (oldest updated_at_utc)
+            store.record_run("op-new", items=10, bytes_done=100, duration_sec=1.0)
+            with open(hist_path, "r", encoding="utf-8") as fh:
+                saved = json.load(fh)
+            self.assertEqual(len(saved["profiles"]), mail_progress.MAX_HISTORY_PROFILES)
+            self.assertNotIn("op-005", saved["profiles"])
+            self.assertIn("op-new", saved["profiles"])
+            # Refresh op-000 then add another new key; op-001 (not refreshed op-000) should be evicted
+            store.record_run("op-000", items=10, bytes_done=100, duration_sec=1.0)
+            store.record_run("op-new-2", items=10, bytes_done=100, duration_sec=1.0)
+            with open(hist_path, "r", encoding="utf-8") as fh:
+                saved2 = json.load(fh)
+            self.assertEqual(len(saved2["profiles"]), mail_progress.MAX_HISTORY_PROFILES)
+            self.assertIn("op-000", saved2["profiles"])
+            self.assertNotIn("op-001", saved2["profiles"])
+            self.assertIn("op-new-2", saved2["profiles"])
+
+    def test_operation_key_length_cap(self):
+        with tempfile.TemporaryDirectory() as td:
+            hist_path = os.path.join(td, "keylen.json")
+            ok_key = "k" * mail_progress.MAX_OPERATION_KEY_LEN
+            too_long = "k" * (mail_progress.MAX_OPERATION_KEY_LEN + 1)
+            with open(hist_path, "w", encoding="utf-8", newline="\n") as fh:
+                json.dump(
+                    {
+                        "version": "1.0",
+                        "profiles": {
+                            too_long: {"runs": 3, "recent_samples": []},
+                            ok_key: {"runs": 2, "ewma_item_rate": 5.0, "recent_samples": []},
+                        },
+                    },
+                    fh,
+                )
+
+            store = ThroughputHistoryStore(path=hist_path, enabled=True)
+            self.assertIsNone(store.get_profile(too_long))
+            self.assertIsNotNone(store.get_profile(ok_key))
+            self.assertIsNone(store.record_run(too_long, items=10, bytes_done=100, duration_sec=1.0))
+            updated = store.record_run(ok_key, items=10, bytes_done=100, duration_sec=1.0)
+            self.assertIsNotNone(updated)
+            self.assertEqual(updated.runs, 3)
+
+    def test_oversized_and_corrupt_files_not_silently_overwritten(self):
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Oversized file (> MAX_HISTORY_FILE_BYTES) is left untouched and clears in-memory state
+            big_path = os.path.join(td, "oversized.json")
+            store = ThroughputHistoryStore(path=big_path, enabled=True)
+            store.record_run("eml", items=10, bytes_done=100, duration_sec=1.0)
+            self.assertIsNotNone(store.get_profile("eml"))
+
+            big_payload = b"x" * (mail_progress.MAX_HISTORY_FILE_BYTES + 128)
+            with open(big_path, "wb") as fh:
+                fh.write(big_payload)
+            self.assertIsNone(store.record_run("eml", items=10, bytes_done=100, duration_sec=1.0))
+            self.assertIsNone(store.get_profile("eml"))
+            self.assertEqual(os.path.getsize(big_path), len(big_payload))
+
+            # 2. Corrupt JSON file is left untouched
+            bad_path = os.path.join(td, "corrupt.json")
+            raw_bad = b"{corrupt json!"
+            with open(bad_path, "wb") as fh:
+                fh.write(raw_bad)
+            bad_store = ThroughputHistoryStore(path=bad_path, enabled=True)
+            self.assertIsNone(bad_store.record_run("mbox", items=10, bytes_done=100, duration_sec=1.0))
+            with open(bad_path, "rb") as fh:
+                self.assertEqual(fh.read(), raw_bad)
+
+            # 3. Hand-edited recent_samples list is trimmed on load
+            trim_path = os.path.join(td, "trim.json")
+            many_samples = [
+                {"item_rate": float(i + 1), "recorded_at_utc": "2026-01-01T00:00:00Z"}
+                for i in range(mail_progress.MAX_HISTORY_SAMPLES_PER_OP + 20)
+            ]
+            with open(trim_path, "w", encoding="utf-8", newline="\n") as fh:
+                json.dump({"version": "1.0", "profiles": {"eml": {"runs": 50, "recent_samples": many_samples}}}, fh)
+            trim_store = ThroughputHistoryStore(path=trim_path, enabled=True)
+            self.assertEqual(
+                len(trim_store._profiles["eml"]["recent_samples"]),
+                mail_progress.MAX_HISTORY_SAMPLES_PER_OP,
+            )
+
+    def test_save_enforces_serialized_size_fsync_win_long_path_and_lf(self):
+        with tempfile.TemporaryDirectory() as td:
+            hist_path = os.path.join(td, "save_hygiene.json")
+            store = ThroughputHistoryStore(path=hist_path, enabled=True)
+            with (
+                mock.patch.object(mail_progress.os, "fsync", wraps=os.fsync) as mock_fsync,
+                mock.patch.object(mail_progress, "win_long_path", wraps=mail_progress.win_long_path) as mock_wlp,
+            ):
+                store.record_run("eml", items=10, bytes_done=100, duration_sec=1.0)
+            self.assertTrue(mock_fsync.called)
+            self.assertGreaterEqual(mock_wlp.call_count, 3)
+            with open(hist_path, "rb") as fh:
+                raw = fh.read()
+            self.assertNotIn(b"\r\n", raw)
+            self.assertIn(b"\n", raw)
+
+            # Serialized size cap evicts oldest profiles instead of exceeding MAX_HISTORY_FILE_BYTES
+            with mock.patch.object(mail_progress, "MAX_HISTORY_FILE_BYTES", 1024):
+                store._persist_blocked = False
+                store._profiles = {
+                    f"op-{i}": {
+                        "runs": 1,
+                        "updated_at_utc": f"2026-01-01T00:00:{i:02d}Z",
+                        "recent_samples": [{"item_rate": 10.0, "note": "x" * 200}],
+                    }
+                    for i in range(6)
+                }
+                store._save_locked()
+            self.assertLessEqual(os.path.getsize(hist_path), 1024)
+            with open(hist_path, "r", encoding="utf-8") as fh:
+                shrunk = json.load(fh)
+            self.assertIn("op-5", shrunk["profiles"])
+            self.assertNotIn("op-0", shrunk["profiles"])
+
+            # Single profile exceeding MAX_HISTORY_FILE_BYTES is refused without overwriting file
+            before = open(hist_path, "rb").read()
+            with mock.patch.object(mail_progress, "MAX_HISTORY_FILE_BYTES", 128):
+                store._profiles = {
+                    "only": {
+                        "runs": 1,
+                        "updated_at_utc": "2026-01-01T00:00:00Z",
+                        "recent_samples": [{"note": "x" * 500}],
+                    }
+                }
+                store._save_locked()
+            self.assertEqual(open(hist_path, "rb").read(), before)
+
 
 class TestPredictiveEtaAlgorithm(unittest.TestCase):
     def test_cold_start_historical_only_prediction(self):

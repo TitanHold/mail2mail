@@ -14,9 +14,9 @@ followed by `os.fchmod(fd, 0o600)`).
 | ID | Finding | Severity | Status |
 | --- | --- | --- | --- |
 | 1 | `log_session_discovery`, `log_api_call`, and `log_sync_start` read `self._secrets` outside `self._lock` when calling `sanitize_url()` | Medium | Fixed here |
-| 2 | `_open_private_text()` in `jmap_logger.py` does not pass `os.O_NOFOLLOW` on POSIX | Low | Open (R4a) |
+| 2 | `_open_private_text()` in `jmap_logger.py` does not pass `os.O_NOFOLLOW` on POSIX | Low | Fixed (R4a) |
 | 3 | Redaction covers `Bearer` tokens, URL userinfo, sensitive query keys, and registered secrets, not `Basic`/`Cookie` headers in raw error strings or URL-encoded secrets under non-sensitive query keys | Low | Open (note) |
-| 4 | `mail_csv_export.classify_batch_task_status()` buckets `"partial"` (from R3e) into `"running"` | Low | Open (R4b) |
+| 4 | `mail_csv_export.classify_batch_task_status()` buckets `"partial"` (from R3e) into `"running"` | Low | Fixed (R4b) |
 | 5 | `mail_csv_export.py` reads entire logs with `fp.readlines()` and `errors="replace"`, whereas `jmap_logger.load_jmap_log()` uses strict UTF-8; `export_batch_queue_to_csv()` does not wrap `UnicodeDecodeError`; `--since`/`--until` silently drop malformed timestamps | Low | Open (note) |
 | 6 | `jmap_logger.py` retains all latency samples and `_reconciliation_errors` in memory without a bound | Low | Open (note) |
 | 7 | `mail_io_utils._PLAIN_NUMBER_RE` ends with `$` rather than `\Z`, matching `"-1\n"` as a plain number | Low | Open (note) |
@@ -69,7 +69,9 @@ concurrent thread test in `tests/test_jmap_logger.py`.
 
 ## Follow-up items
 
-- **R4a:** Pass `os.O_NOFOLLOW` (where available on POSIX) in `jmap_logger._open_private_text()`
-  so a pre-created symlink cannot be followed and chmod'd.
-- **R4b:** Decide how `mail_csv_export.classify_batch_task_status()` should classify `"partial"`
-  batch jobs (currently falls through to `"running"`).
+- **R4a (Fixed):** `jmap_logger._open_private_text()` now passes `os.O_NOFOLLOW` (when
+  available on POSIX) so a pre-created symlink cannot be followed or chmod'd. Covered by a
+  POSIX symlink-refusal test in `tests/test_jmap_logger.py`.
+- **R4b (Fixed):** `mail_csv_export.classify_batch_task_status()` now maps `"partial"` to
+  `"partial"` (matching R3e), and `"partial"` is included in `VALID_BATCH_STATUS_FILTERS`
+  and the `mail2mail_export_csv` schema enum. Covered in `tests/test_csv_export.py`.

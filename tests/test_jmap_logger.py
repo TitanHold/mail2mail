@@ -18,6 +18,7 @@ Verifies:
 
 from __future__ import annotations
 
+import errno
 import http.server
 import json
 import os
@@ -474,6 +475,33 @@ class TestJmapOperationLogger(unittest.TestCase):
             t1.join()
             t2.join()
         self.assertEqual(errors, [])
+
+    @unittest.skipUnless(
+        os.name == "posix" and hasattr(os, "O_NOFOLLOW") and hasattr(os, "symlink"),
+        "POSIX O_NOFOLLOW symlink refusal test",
+    )
+    def test_open_private_text_refuses_symlinks_posix(self) -> None:
+        target = os.path.join(self.temp_dir, "target.txt")
+        with open(target, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("sentinel\n")
+        os.chmod(target, 0o644)
+
+        sym_existing = os.path.join(self.temp_dir, "sym_existing.jsonl")
+        os.symlink(target, sym_existing)
+        with self.assertRaises(OSError) as ctx:
+            JmapOperationLogger(log_file=sym_existing)
+        self.assertEqual(ctx.exception.errno, errno.ELOOP)
+        with open(target, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "sentinel\n")
+        self.assertEqual(os.stat(target).st_mode & 0o777, 0o644)
+
+        dangling_target = os.path.join(self.temp_dir, "never_created.txt")
+        sym_dangling = os.path.join(self.temp_dir, "sym_dangling.jsonl")
+        os.symlink(dangling_target, sym_dangling)
+        with self.assertRaises(OSError) as ctx_dangling:
+            jmap_logger._open_private_text(sym_dangling, "a", encoding="utf-8")
+        self.assertEqual(ctx_dangling.exception.errno, errno.ELOOP)
+        self.assertFalse(os.path.exists(dangling_target))
 
 
 if __name__ == "__main__":
