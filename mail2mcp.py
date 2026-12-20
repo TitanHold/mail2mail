@@ -17,9 +17,12 @@ import json
 import math
 import os
 import platform
+import re
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections import OrderedDict
@@ -788,6 +791,8 @@ _SNAPSHOT_LOCK = threading.Lock()
 _MAX_ISSUED_SNAPSHOTS = 1024
 _ISSUED_SNAPSHOTS: OrderedDict[str, Tuple[Dict[str, Any], bool]] = OrderedDict()
 _MAX_INLINE_BACKUP_BYTES = 4 * 1024 * 1024
+_MAX_ROLLBACK_SNAPSHOT_BYTES = _MAX_INLINE_BACKUP_BYTES
+_SNAPSHOT_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _ROLLBACK_ACTIONS = (
     "mail2mail_convert",
     "mail2mail_audit",
@@ -797,11 +802,163 @@ _ROLLBACK_ACTIONS = (
 )
 
 
+def _is_valid_snapshot_id(snapshot_id: Any) -> bool:
+    if not isinstance(snapshot_id, str) or not snapshot_id:
+        return False
+    if snapshot_id in (".", "..") or ".." in snapshot_id or "/" in snapshot_id or "\\" in snapshot_id:
+        return False
+    return _SNAPSHOT_ID_RE.fullmatch(snapshot_id) is not None
+
+
+def _validate_rollback_dir(rollback_dir: str, *, create: bool) -> str:
+    """Validate rollback persistence directory and reject symlinks or non-directories."""
+    if not isinstance(rollback_dir, str) or not rollback_dir.strip() or any(ord(ch) < 32 for ch in rollback_dir):
+        raise ValueError("Invalid rollback_dir path")
+    norm = os.path.normpath(os.path.abspath(rollback_dir))
+    if os.path.islink(norm):
+        raise ValueError(f"rollback_dir cannot be a symlink: {rollback_dir}")
+    if os.path.exists(norm):
+        st = os.lstat(norm)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"rollback_dir must be a regular directory: {rollback_dir}")
+        if os.name == "posix":
+            try:
+                os.chmod(norm, 0o700)
+            except OSError:
+                pass
+    elif create:
+        os.makedirs(norm, mode=0o700, exist_ok=True)
+        st = os.lstat(norm)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"rollback_dir must be a regular directory: {rollback_dir}")
+        if os.name == "posix":
+            try:
+                os.chmod(norm, 0o700)
+            except OSError:
+                pass
+    return norm
+
+
 def _canonical_snapshot_json(snapshot: Dict[str, Any]) -> Optional[str]:
     try:
         return json.dumps(snapshot, sort_keys=True, separators=(",", ":"), allow_nan=False)
     except (TypeError, ValueError):
         return None
+
+
+def _persist_rollback_snapshot(rollback_dir: str, snapshot: Dict[str, Any]) -> str:
+    """Atomically persist a live restorable rollback snapshot with owner-only permissions."""
+    snapshot_id = snapshot.get("snapshot_id")
+    if not _is_valid_snapshot_id(snapshot_id):
+        raise ValueError(f"Invalid rollback snapshot_id: {snapshot_id!r}")
+    norm_dir = _validate_rollback_dir(rollback_dir, create=True)
+    snap_path = os.path.join(norm_dir, f"{snapshot_id}.rollback.json")
+    if os.path.islink(snap_path):
+        raise ValueError(f"Refusing to overwrite symlinked rollback snapshot: {snapshot_id}")
+    canon = _canonical_snapshot_json(snapshot)
+    if canon is None:
+        raise ValueError("Rollback snapshot is not valid canonical JSON")
+    payload = (canon + "\n").encode("utf-8")
+    fd, tmp_path = tempfile.mkstemp(prefix=".rb_", suffix=".tmp", dir=norm_dir)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            if os.name == "posix":
+                try:
+                    os.fchmod(fh.fileno(), 0o600)
+                except OSError:
+                    pass
+            fh.write(payload)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_path, snap_path)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+    return snap_path
+
+
+def _read_and_verify_persisted_snapshot(
+    rollback_dir: str,
+    snapshot_id: Any,
+    submitted_canon: Optional[str],
+    *,
+    consume: bool,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Verify a persisted rollback snapshot file and optionally unlink it atomically."""
+    if not _is_valid_snapshot_id(snapshot_id):
+        return None, "SAFETY REFUSAL: invalid rollback snapshot_id"
+    try:
+        norm_dir = _validate_rollback_dir(rollback_dir, create=False)
+    except (ValueError, OSError) as exc:
+        return None, f"SAFETY REFUSAL: invalid rollback_dir: {exc}"
+
+    snap_path = os.path.join(norm_dir, f"{snapshot_id}.rollback.json")
+    try:
+        st = os.lstat(snap_path)
+    except FileNotFoundError:
+        return None, "SAFETY REFUSAL: unknown, forged, or already consumed rollback snapshot"
+    except OSError:
+        return None, "SAFETY REFUSAL: unable to inspect persisted rollback snapshot"
+
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return None, "SAFETY REFUSAL: persisted rollback snapshot must be a regular non-symlink file"
+    if st.st_size > _MAX_ROLLBACK_SNAPSHOT_BYTES:
+        return None, "SAFETY REFUSAL: persisted rollback snapshot exceeds size limit"
+
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(snap_path, open_flags)
+    except FileNotFoundError:
+        return None, "SAFETY REFUSAL: unknown, forged, or already consumed rollback snapshot"
+    except OSError:
+        return None, "SAFETY REFUSAL: unable to open persisted rollback snapshot safely"
+
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            fst = os.fstat(fh.fileno())
+            if not stat.S_ISREG(fst.st_mode):
+                return None, "SAFETY REFUSAL: persisted rollback snapshot must be a regular non-symlink file"
+            if fst.st_size > _MAX_ROLLBACK_SNAPSHOT_BYTES:
+                return None, "SAFETY REFUSAL: persisted rollback snapshot exceeds size limit"
+            raw = fh.read(_MAX_ROLLBACK_SNAPSHOT_BYTES + 1)
+    except OSError:
+        return None, "SAFETY REFUSAL: unable to read persisted rollback snapshot"
+
+    if len(raw) > _MAX_ROLLBACK_SNAPSHOT_BYTES:
+        return None, "SAFETY REFUSAL: persisted rollback snapshot exceeds size limit"
+
+    try:
+        loaded = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
+        return None, "SAFETY REFUSAL: persisted rollback snapshot is corrupt"
+
+    if (
+        not isinstance(loaded, dict)
+        or loaded.get("snapshot_id") != snapshot_id
+        or loaded.get("restorable") is not True
+    ):
+        return None, "SAFETY REFUSAL: rollback snapshot does not match server-issued state"
+
+    stored_canon = _canonical_snapshot_json(loaded)
+    if submitted_canon is None or stored_canon is None or submitted_canon != stored_canon:
+        return None, "SAFETY REFUSAL: rollback snapshot does not match server-issued state"
+
+    if consume:
+        try:
+            os.unlink(snap_path)
+        except FileNotFoundError:
+            return None, "SAFETY REFUSAL: unknown, forged, or already consumed rollback snapshot"
+        except OSError:
+            return None, "SAFETY REFUSAL: unable to consume persisted rollback snapshot"
+
+    return copy.deepcopy(loaded), None
 
 
 def _build_rollback_snapshot(
@@ -811,12 +968,13 @@ def _build_rollback_snapshot(
     restore_hint: str,
     restorable: bool = True,
     is_live_issued: bool = False,
+    rollback_dir: Optional[str] = None,
 ) -> Dict[str, Any]:
     unix_ms = int(time.time() * 1000)
     captured_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     with _SNAPSHOT_LOCK:
         seq = next(_SNAPSHOT_SEQ)
-        snapshot_id = f"rb-{unix_ms}-{seq:04d}"
+        snapshot_id = f"rb-{unix_ms}-{os.getpid()}-{seq:04d}"
         snapshot = {
             "snapshot_id": snapshot_id,
             "action": action,
@@ -826,6 +984,8 @@ def _build_rollback_snapshot(
             "restore_hint": restore_hint,
             "restorable": bool(restorable),
         }
+        if is_live_issued and restorable and rollback_dir is not None:
+            _persist_rollback_snapshot(rollback_dir, snapshot)
         _ISSUED_SNAPSHOTS[snapshot_id] = (copy.deepcopy(snapshot), bool(is_live_issued))
         while len(_ISSUED_SNAPSHOTS) > _MAX_ISSUED_SNAPSHOTS:
             _ISSUED_SNAPSHOTS.popitem(last=False)
@@ -1314,6 +1474,7 @@ def handle_jsonrpc(
     req: Any,
     allow_mutating: bool = False,
     dry_run_only: bool = False,
+    rollback_dir: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """Process a single JSON-RPC 2.0 request."""
     if not isinstance(req, dict):
@@ -1402,6 +1563,19 @@ def handle_jsonrpc(
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "error": {"code": -32602, "message": f"Invalid params: {schema_err}"},
+                }
+
+        if rollback_dir is not None and _is_mutating_call(name, args) and args.get("dry_run") is not True:
+            try:
+                _validate_rollback_dir(rollback_dir, create=True)
+            except (ValueError, OSError) as exc:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32003,
+                        "message": f"SAFETY REFUSAL: invalid rollback_dir: {exc}",
+                    },
                 }
 
         try:
@@ -1499,6 +1673,7 @@ def handle_jsonrpc(
                     hint,
                     restorable=restorable,
                     is_live_issued=True,
+                    rollback_dir=rollback_dir,
                 )
             elif name == "mail2mail_audit":
                 is_mut = _is_mutating_call(name, args)
@@ -1520,6 +1695,7 @@ def handle_jsonrpc(
                         f"Restore or remove audit CSV '{pre['output_csv']}'",
                         restorable=restorable,
                         is_live_issued=True,
+                        rollback_dir=rollback_dir,
                     )
             elif name == "mail2mail_split":
                 pre = _capture_split_prestate(args)
@@ -1549,6 +1725,7 @@ def handle_jsonrpc(
                     hint,
                     restorable=restorable,
                     is_live_issued=True,
+                    rollback_dir=rollback_dir,
                 )
             elif name == "mail2mail_validate":
                 res = run_validate(
@@ -1586,6 +1763,7 @@ def handle_jsonrpc(
                     f"Remove {len(pre['created_targets'])} newly created batch target(s)",
                     restorable=restorable,
                     is_live_issued=True,
+                    rollback_dir=rollback_dir,
                 )
             elif name == "mail2mail_export_csv":
                 pre = _capture_export_csv_prestate(args)
@@ -1614,6 +1792,7 @@ def handle_jsonrpc(
                     f"Restore or remove exported CSV '{pre['output_path']}'",
                     restorable=restorable,
                     is_live_issued=True,
+                    rollback_dir=rollback_dir,
                 )
             else:
                 return {
@@ -1716,44 +1895,93 @@ def handle_jsonrpc(
 
         snapshot_id = snapshot.get("snapshot_id")
         submitted_canon = _canonical_snapshot_json(snapshot)
-        with _SNAPSHOT_LOCK:
-            entry = (
-                _ISSUED_SNAPSHOTS.get(snapshot_id)
-                if isinstance(snapshot_id, str) and snapshot_id.strip()
-                else None
-            )
-            if entry is None:
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {
-                        "code": -32003,
-                        "message": "SAFETY REFUSAL: unknown, forged, or already consumed rollback snapshot",
-                    },
-                }
-            raw_stored_snapshot, is_live_issued = entry
-            if not dry_run and not is_live_issued:
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {
-                        "code": -32003,
-                        "message": "SAFETY REFUSAL: dry-run rollback snapshot cannot be executed as a live rollback",
-                    },
-                }
-            stored_canon = _canonical_snapshot_json(raw_stored_snapshot)
-            if submitted_canon is None or stored_canon is None or submitted_canon != stored_canon:
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {
-                        "code": -32003,
-                        "message": "SAFETY REFUSAL: rollback snapshot does not match server-issued state",
-                    },
-                }
-            stored_snapshot = copy.deepcopy(raw_stored_snapshot)
-            if not dry_run:
-                _ISSUED_SNAPSHOTS.pop(snapshot_id, None)
+        stored_snapshot: Optional[Dict[str, Any]] = None
+        if rollback_dir is not None:
+            with _SNAPSHOT_LOCK:
+                mem_entry = (
+                    _ISSUED_SNAPSHOTS.get(snapshot_id)
+                    if isinstance(snapshot_id, str) and snapshot_id.strip()
+                    else None
+                )
+                if not dry_run and mem_entry is not None and not mem_entry[1]:
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {
+                            "code": -32003,
+                            "message": "SAFETY REFUSAL: dry-run rollback snapshot cannot be executed as a live rollback",
+                        },
+                    }
+                if dry_run and mem_entry is not None and not mem_entry[1]:
+                    stored_canon = _canonical_snapshot_json(mem_entry[0])
+                    if submitted_canon is None or stored_canon is None or submitted_canon != stored_canon:
+                        return {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {
+                                "code": -32003,
+                                "message": "SAFETY REFUSAL: rollback snapshot does not match server-issued state",
+                            },
+                        }
+                    stored_snapshot = copy.deepcopy(mem_entry[0])
+            if stored_snapshot is None:
+                stored_snapshot, err_msg = _read_and_verify_persisted_snapshot(
+                    rollback_dir,
+                    snapshot_id,
+                    submitted_canon,
+                    consume=not dry_run,
+                )
+                if stored_snapshot is None:
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {
+                            "code": -32003,
+                            "message": err_msg or "SAFETY REFUSAL: unknown, forged, or already consumed rollback snapshot",
+                        },
+                    }
+                if not dry_run:
+                    with _SNAPSHOT_LOCK:
+                        _ISSUED_SNAPSHOTS.pop(snapshot_id, None)
+        else:
+            with _SNAPSHOT_LOCK:
+                entry = (
+                    _ISSUED_SNAPSHOTS.get(snapshot_id)
+                    if isinstance(snapshot_id, str) and snapshot_id.strip()
+                    else None
+                )
+                if entry is None:
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {
+                            "code": -32003,
+                            "message": "SAFETY REFUSAL: unknown, forged, or already consumed rollback snapshot",
+                        },
+                    }
+                raw_stored_snapshot, is_live_issued = entry
+                if not dry_run and not is_live_issued:
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {
+                            "code": -32003,
+                            "message": "SAFETY REFUSAL: dry-run rollback snapshot cannot be executed as a live rollback",
+                        },
+                    }
+                stored_canon = _canonical_snapshot_json(raw_stored_snapshot)
+                if submitted_canon is None or stored_canon is None or submitted_canon != stored_canon:
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {
+                            "code": -32003,
+                            "message": "SAFETY REFUSAL: rollback snapshot does not match server-issued state",
+                        },
+                    }
+                stored_snapshot = copy.deepcopy(raw_stored_snapshot)
+                if not dry_run:
+                    _ISSUED_SNAPSHOTS.pop(snapshot_id, None)
 
         try:
             rb_res = _execute_rollback(stored_snapshot, dry_run=dry_run)
@@ -1820,7 +2048,11 @@ def _read_bounded_line(stream: Any, max_bytes: int = _MAX_RPC_LINE_BYTES) -> Tup
             return "".join(chunks), False
 
 
-def run_stdio_server(allow_mutating: bool = False, dry_run_only: bool = False) -> None:
+def run_stdio_server(
+    allow_mutating: bool = False,
+    dry_run_only: bool = False,
+    rollback_dir: Optional[str] = None,
+) -> None:
     """Run standard I/O newline-delimited JSON-RPC loop."""
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -1859,7 +2091,12 @@ def run_stdio_server(allow_mutating: bool = False, dry_run_only: bool = False) -
             continue
 
         try:
-            resp = handle_jsonrpc(req, allow_mutating=allow_mutating, dry_run_only=dry_run_only)
+            resp = handle_jsonrpc(
+                req,
+                allow_mutating=allow_mutating,
+                dry_run_only=dry_run_only,
+                rollback_dir=rollback_dir,
+            )
             if resp is not None:
                 sys.stdout.write(json.dumps(resp) + "\n")
                 sys.stdout.flush()
@@ -1874,6 +2111,32 @@ def run_stdio_server(allow_mutating: bool = False, dry_run_only: bool = False) -
             sys.stdout.flush()
 
 
+def _parse_cli_args(args: List[str]) -> Tuple[bool, bool, Optional[str]]:
+    """Parse CLI policy and rollback persistence flags."""
+    allow_mutating = False
+    dry_run_only = False
+    rollback_dir: Optional[str] = None
+    idx = 0
+    while idx < len(args):
+        arg = args[idx]
+        if arg == "--allow-mutating":
+            allow_mutating = True
+        elif arg == "--dry-run-only":
+            dry_run_only = True
+        elif arg == "--rollback-dir":
+            if idx + 1 >= len(args) or not args[idx + 1].strip():
+                raise ValueError("--rollback-dir requires a non-empty directory path")
+            rollback_dir = args[idx + 1]
+            idx += 1
+        elif arg.startswith("--rollback-dir="):
+            val = arg.split("=", 1)[1]
+            if not val.strip():
+                raise ValueError("--rollback-dir requires a non-empty directory path")
+            rollback_dir = val
+        idx += 1
+    return allow_mutating, dry_run_only, rollback_dir
+
+
 def main(argv: Optional[List[str]] = None) -> None:
     args = argv if argv is not None else sys.argv[1:]
     if "--tools" in args:
@@ -1884,16 +2147,27 @@ def main(argv: Optional[List[str]] = None) -> None:
         print(
             "mail2mail MCP Server (Model Context Protocol)\n\n"
             "Usage:\n"
-            "  python mail2mcp.py                   Run stdio JSON-RPC server (ReadOnlyOnly default)\n"
-            "  python mail2mcp.py --dry-run-only    Allow read-only tools and dry_run=true previews only\n"
-            "  python mail2mcp.py --allow-mutating  Permit disk-writing tools with confirm_destructive=true\n"
-            "  python mail2mcp.py --tools           Print tool schemas in JSON format\n"
+            "  python mail2mcp.py                        Run stdio JSON-RPC server (ReadOnlyOnly default)\n"
+            "  python mail2mcp.py --dry-run-only         Allow read-only tools and dry_run=true previews only\n"
+            "  python mail2mcp.py --allow-mutating       Permit disk-writing tools with confirm_destructive=true\n"
+            "  python mail2mcp.py --rollback-dir <PATH>  Persist live rollback snapshots for cross-process consumption\n"
+            "  python mail2mcp.py --tools                Print tool schemas in JSON format\n"
         )
         return
 
-    allow_mutating = "--allow-mutating" in args
-    dry_run_only = "--dry-run-only" in args
-    run_stdio_server(allow_mutating=allow_mutating, dry_run_only=dry_run_only)
+    try:
+        allow_mutating, dry_run_only, rollback_dir = _parse_cli_args(args)
+        if rollback_dir is not None:
+            rollback_dir = _validate_rollback_dir(rollback_dir, create=True)
+    except (ValueError, OSError) as exc:
+        sys.stderr.write(f"Error: {exc}\n")
+        sys.exit(2)
+
+    run_stdio_server(
+        allow_mutating=allow_mutating,
+        dry_run_only=dry_run_only,
+        rollback_dir=rollback_dir,
+    )
 
 
 if __name__ == "__main__":

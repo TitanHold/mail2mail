@@ -1556,5 +1556,345 @@ class TestMail2Mcp(unittest.TestCase):
         self.assertEqual(lines[1]["id"], 951)
 
 
+
+    def test_guap_rollback_dir_cross_instance_replay_tamper_dry_run_and_symlinks(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src_mbox = os.path.join(tmpdir, "src.mbox")
+            with open(src_mbox, "wb") as f:
+                f.write(b"From a@b.com Fri Nov 6 10:00:00 2026\r\nFrom: a@b.com\r\nSubject: S\r\n\r\nBody\r\n")
+
+            rb_dir = os.path.join(tmpdir, "rollback_store")
+            conv_dest = os.path.join(tmpdir, "conv_out")
+            dry_dest = os.path.join(tmpdir, "dry_out")
+
+            mail2mcp._ISSUED_SNAPSHOTS.clear()
+
+            # Dry-run never persists a file to rollback_dir
+            dry_resp = mail2mcp.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1200,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "mail2mail_convert",
+                        "arguments": {"source": src_mbox, "destination": dry_dest, "dry_run": True},
+                    },
+                },
+                dry_run_only=True,
+                rollback_dir=rb_dir,
+            )
+            self.assertFalse(dry_resp["result"]["isError"])
+            self.assertFalse(os.path.exists(rb_dir))
+
+            # Server A issues a live restorable snapshot
+            live_resp = mail2mcp.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1201,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "mail2mail_convert",
+                        "arguments": {
+                            "source": src_mbox,
+                            "destination": conv_dest,
+                            "target_format": "eml",
+                            "confirm_destructive": True,
+                        },
+                    },
+                },
+                allow_mutating=True,
+                rollback_dir=rb_dir,
+            )
+            self.assertFalse(live_resp["result"]["isError"])
+            live_snap = json.loads(live_resp["result"]["content"][0]["text"])["rollback_snapshot"]
+            snap_id = live_snap["snapshot_id"]
+            snap_file = os.path.join(rb_dir, f"{snap_id}.rollback.json")
+            self.assertTrue(os.path.isfile(snap_file))
+            self.assertTrue(os.path.isdir(conv_dest))
+            if os.name == "posix":
+                self.assertEqual(os.stat(rb_dir).st_mode & 0o777, 0o700)
+                self.assertEqual(os.stat(snap_file).st_mode & 0o777, 0o600)
+
+            # Save Server A's in-memory state, then clear to simulate a fresh Server B
+            server_a_mem = mail2mcp._ISSUED_SNAPSHOTS.copy()
+            mail2mcp._ISSUED_SNAPSHOTS.clear()
+
+            # Tampered snapshot fails -32003 without deleting persisted snapshot file
+            tampered = json.loads(json.dumps(live_snap))
+            tampered["restore_hint"] = "tampered"
+            tampered_resp = mail2mcp.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1202,
+                    "method": "guap/rollback",
+                    "params": {"snapshot": tampered, "confirm_destructive": True},
+                },
+                allow_mutating=True,
+                rollback_dir=rb_dir,
+            )
+            self.assertEqual(tampered_resp["error"]["code"], -32003)
+            self.assertTrue(os.path.isfile(snap_file))
+            self.assertTrue(os.path.isdir(conv_dest))
+
+            # Traversal / invalid snapshot_id values rejected with -32003
+            for bad_id in ("../evil", "a/b", "a\\b", ".", "..", "rb-missing-0001", "bad id!"):
+                bad_snap = dict(live_snap, snapshot_id=bad_id)
+                bad_resp = mail2mcp.handle_jsonrpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1203,
+                        "method": "guap/rollback",
+                        "params": {"snapshot": bad_snap, "confirm_destructive": True},
+                    },
+                    allow_mutating=True,
+                    rollback_dir=rb_dir,
+                )
+                self.assertEqual(bad_resp["error"]["code"], -32003, f"expected -32003 for {bad_id!r}")
+
+            # Dry-run preview on Server B succeeds without consuming snapshot file
+            preview_resp = mail2mcp.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1204,
+                    "method": "guap/rollback",
+                    "params": {"snapshot": live_snap, "dry_run": True},
+                },
+                allow_mutating=True,
+                rollback_dir=rb_dir,
+            )
+            self.assertEqual(preview_resp["result"]["structuredContent"]["status"], "dry_run")
+            self.assertTrue(os.path.isfile(snap_file))
+            self.assertTrue(os.path.isdir(conv_dest))
+
+            # Fresh Server B consumes live snapshot once OK and unlinks snapshot file
+            consume_resp = mail2mcp.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1205,
+                    "method": "guap/rollback",
+                    "params": {"snapshot": live_snap, "confirm_destructive": True},
+                },
+                allow_mutating=True,
+                rollback_dir=rb_dir,
+            )
+            self.assertEqual(consume_resp["result"]["structuredContent"]["status"], "rolled_back")
+            self.assertFalse(os.path.exists(conv_dest))
+            self.assertFalse(os.path.exists(snap_file))
+
+            # Replay on Server B fails -32003
+            os.makedirs(conv_dest, exist_ok=True)
+            replay_b = mail2mcp.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1206,
+                    "method": "guap/rollback",
+                    "params": {"snapshot": live_snap, "confirm_destructive": True},
+                },
+                allow_mutating=True,
+                rollback_dir=rb_dir,
+            )
+            self.assertEqual(replay_b["error"]["code"], -32003)
+            self.assertTrue(os.path.isdir(conv_dest))
+
+            # Even Server A with stale in-memory entry cannot replay after Server B unlinked it
+            mail2mcp._ISSUED_SNAPSHOTS.clear()
+            mail2mcp._ISSUED_SNAPSHOTS.update(server_a_mem)
+            replay_a = mail2mcp.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1207,
+                    "method": "guap/rollback",
+                    "params": {"snapshot": live_snap, "confirm_destructive": True},
+                },
+                allow_mutating=True,
+                rollback_dir=rb_dir,
+            )
+            self.assertEqual(replay_a["error"]["code"], -32003)
+            self.assertTrue(os.path.isdir(conv_dest))
+
+            # Oversized (> 4 MiB) snapshot file rejected with -32003
+            big_id = "rb-oversized-1"
+            big_path = os.path.join(rb_dir, f"{big_id}.rollback.json")
+            with open(big_path, "wb") as f:
+                f.write(b" " * (mail2mcp._MAX_ROLLBACK_SNAPSHOT_BYTES + 64))
+            big_resp = mail2mcp.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1208,
+                    "method": "guap/rollback",
+                    "params": {"snapshot": dict(live_snap, snapshot_id=big_id), "confirm_destructive": True},
+                },
+                allow_mutating=True,
+                rollback_dir=rb_dir,
+            )
+            self.assertEqual(big_resp["error"]["code"], -32003)
+
+            # Atomic persist cleans temp file if os.replace fails
+            tmp_test_snap = dict(live_snap, snapshot_id="rb-cleanup-1")
+            with patch("mail2mcp.os.replace", side_effect=OSError("simulated replace error")):
+                with self.assertRaises(OSError):
+                    mail2mcp._persist_rollback_snapshot(rb_dir, tmp_test_snap)
+            leftovers = [n for n in os.listdir(rb_dir) if n.startswith(".rb_") and n.endswith(".tmp")]
+            self.assertEqual(leftovers, [])
+
+            # Symlinked rollback file and symlinked rollback_dir rejected (-32003)
+            if hasattr(os, "symlink"):
+                real_dir = os.path.join(tmpdir, "real_rb")
+                os.makedirs(real_dir, exist_ok=True)
+                sym_dir = os.path.join(tmpdir, "sym_rb")
+                try:
+                    os.symlink(real_dir, sym_dir)
+                except OSError:
+                    pass
+                else:
+                    blocked_dest = os.path.join(tmpdir, "never_created")
+                    sym_conv = mail2mcp.handle_jsonrpc(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 1209,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "mail2mail_convert",
+                                "arguments": {
+                                    "source": src_mbox,
+                                    "destination": blocked_dest,
+                                    "target_format": "eml",
+                                    "confirm_destructive": True,
+                                },
+                            },
+                        },
+                        allow_mutating=True,
+                        rollback_dir=sym_dir,
+                    )
+                    self.assertEqual(sym_conv["error"]["code"], -32003)
+                    self.assertFalse(os.path.exists(blocked_dest))
+
+                    sym_rb = mail2mcp.handle_jsonrpc(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 1210,
+                            "method": "guap/rollback",
+                            "params": {"snapshot": live_snap, "confirm_destructive": True},
+                        },
+                        allow_mutating=True,
+                        rollback_dir=sym_dir,
+                    )
+                    self.assertEqual(sym_rb["error"]["code"], -32003)
+
+                sym_id = "rb-symlink-1"
+                target_snap = dict(live_snap, snapshot_id=sym_id)
+                real_snap_file = os.path.join(tmpdir, "real_snap.json")
+                with open(real_snap_file, "w", encoding="utf-8") as f:
+                    json.dump(target_snap, f)
+                sym_snap_path = os.path.join(rb_dir, f"{sym_id}.rollback.json")
+                try:
+                    os.symlink(real_snap_file, sym_snap_path)
+                except OSError:
+                    pass
+                else:
+                    sym_file_rb = mail2mcp.handle_jsonrpc(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 1211,
+                            "method": "guap/rollback",
+                            "params": {"snapshot": target_snap, "confirm_destructive": True},
+                        },
+                        allow_mutating=True,
+                        rollback_dir=rb_dir,
+                    )
+                    self.assertEqual(sym_file_rb["error"]["code"], -32003)
+                    self.assertTrue(os.path.isfile(real_snap_file))
+
+    def test_cli_rollback_dir_flag_and_cross_process_roundtrip(self):
+        mcp_script = os.path.join(os.path.dirname(__file__), "..", "mail2mcp.py")
+        main_script = os.path.join(os.path.dirname(__file__), "..", "mail2mail.py")
+
+        # Missing or empty --rollback-dir fails cleanly with exit code 2
+        for bad_argv in (["--rollback-dir"], ["--rollback-dir="], ["--rollback-dir", "   "]):
+            proc_bad = subprocess.run(
+                [sys.executable, mcp_script, *bad_argv],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_bad.returncode, 2)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src_mbox = os.path.join(tmpdir, "src.mbox")
+            with open(src_mbox, "wb") as f:
+                f.write(b"From a@b.com Fri Nov 6 10:00:00 2026\r\nFrom: a@b.com\r\nSubject: S\r\n\r\nBody\r\n")
+            rb_dir = os.path.join(tmpdir, "proc_rb")
+            out_dir = os.path.join(tmpdir, "proc_eml_out")
+
+            if hasattr(os, "symlink"):
+                sym_rb = os.path.join(tmpdir, "sym_cli_rb")
+                os.makedirs(rb_dir, exist_ok=True)
+                try:
+                    os.symlink(rb_dir, sym_rb)
+                except OSError:
+                    pass
+                else:
+                    proc_sym = subprocess.run(
+                        [sys.executable, mcp_script, "--rollback-dir", sym_rb],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(proc_sym.returncode, 2)
+
+            # Process A (via `mail2mail.py mcp`) converts and persists snapshot
+            conv_req = json.dumps({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "mail2mail_convert",
+                    "arguments": {
+                        "source": src_mbox,
+                        "destination": out_dir,
+                        "target_format": "eml",
+                        "confirm_destructive": True,
+                    },
+                },
+            }) + "\n"
+            proc_a = subprocess.run(
+                [sys.executable, main_script, "mcp", "--allow-mutating", "--rollback-dir", rb_dir],
+                input=conv_req,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            resp_a = json.loads(proc_a.stdout.strip())
+            self.assertFalse(resp_a["result"]["isError"])
+            snap = json.loads(resp_a["result"]["content"][0]["text"])["rollback_snapshot"]
+            self.assertTrue(os.path.isdir(out_dir))
+
+            # Process B (via `mail2mcp.py --rollback-dir=...`) consumes snapshot once, replay fails -32003
+            rb_req = json.dumps({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "guap/rollback",
+                "params": {"snapshot": snap, "confirm_destructive": True},
+            }) + "\n"
+            replay_req = json.dumps({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "guap/rollback",
+                "params": {"snapshot": snap, "confirm_destructive": True},
+            }) + "\n"
+            proc_b = subprocess.run(
+                [sys.executable, mcp_script, "--allow-mutating", f"--rollback-dir={rb_dir}"],
+                input=rb_req + replay_req,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            resps_b = [json.loads(ln) for ln in proc_b.stdout.strip().splitlines() if ln.strip()]
+            self.assertEqual(len(resps_b), 2)
+            self.assertEqual(resps_b[0]["result"]["structuredContent"]["status"], "rolled_back")
+            self.assertFalse(os.path.exists(out_dir))
+            self.assertEqual(resps_b[1]["error"]["code"], -32003)
+
+
 if __name__ == "__main__":
     unittest.main()

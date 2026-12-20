@@ -291,6 +291,10 @@ class JmapOperationLogger:
             with self._lock:
                 self._secrets.add(secret)
 
+    def _secrets_snapshot(self) -> Set[str]:
+        with self._lock:
+            return set(self._secrets)
+
     def _emit(self, level: str, event: str, **fields: Any) -> Dict[str, Any]:
         norm_level = _normalize_level(level)
         record: Dict[str, Any] = {
@@ -330,7 +334,7 @@ class JmapOperationLogger:
         return self._emit(
             "INFO" if ok else "ERROR",
             "session_discovery",
-            session_url=sanitize_url(session_url, self._secrets),
+            session_url=sanitize_url(session_url, self._secrets_snapshot()),
             http_status=http_status,
             duration_ms=dur,
             ok=bool(ok),
@@ -369,7 +373,7 @@ class JmapOperationLogger:
             "INFO" if ok else "ERROR",
             "api_call",
             http_method=http_method.upper(),
-            url=sanitize_url(url, self._secrets),
+            url=sanitize_url(url, self._secrets_snapshot()),
             jmap_methods=methods or None,
             http_status=http_status,
             duration_ms=dur,
@@ -436,7 +440,7 @@ class JmapOperationLogger:
         return self._emit(
             "INFO",
             "sync_start",
-            session_url=sanitize_url(session_url, self._secrets),
+            session_url=sanitize_url(session_url, self._secrets_snapshot()),
             account_id=account_id,
             output=output,
             target_format=target_format,
