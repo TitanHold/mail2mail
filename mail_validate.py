@@ -464,7 +464,16 @@ def validate_rfc5322_message(
             elif cte == "base64":
                 raw_payload = part.get_payload(decode=False)
                 if isinstance(raw_payload, str):
-                    compact = re.sub(rb"\s+", b"", raw_payload.encode("ascii", errors="ignore"))
+                    try:
+                        ascii_payload = raw_payload.encode("ascii", errors="strict")
+                    except UnicodeEncodeError as exc:
+                        collector.add_error(
+                            "CORRUPT_BASE64_PAYLOAD",
+                            f"Non-ASCII byte(s) in base64 payload of {part.get_content_type()} part: {exc}",
+                            location,
+                        )
+                        continue
+                    compact = re.sub(rb"\s+", b"", ascii_payload)
                     if compact:
                         try:
                             base64.b64decode(compact, validate=True)

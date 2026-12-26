@@ -189,3 +189,10 @@ test('all built-in presets produce valid commands without errors', () => {
     assert.ok(result.command.length > 0);
   }
 });
+
+test('quoteForShell escapes Unicode PowerShell single quotes and line separators', () => {
+  const curly = quoteForShell("CEO\u2019s\u2018Archive\u201a\u201b's\u2028dir", 'powershell');
+  assert.equal(curly, "'CEO\u2019\u2019s\u2018\u2018Archive\u201a\u201a\u201b\u201b''s dir'");
+  const nel = quoteForShell('foo\u0085bar\u2029baz', 'powershell');
+  assert.equal(nel, "'foo bar baz'");
+});

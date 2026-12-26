@@ -1,9 +1,13 @@
 import { constants as fsConstants, type Dirent } from 'node:fs';
 import fs from 'node:fs/promises';
+import http from 'node:http';
+import https from 'node:https';
+import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import type { Express, NextFunction, Request, Response } from 'express';
+import rateLimit from 'express-rate-limit';
 import {
   createBearerAuth,
   type BearerAuthOptions,
@@ -15,6 +19,7 @@ import {
   sanitizeTelemetryEvent,
   validateJmapMethodCalls,
   validateSameOriginJmapUrl,
+  type ResolvedJmapAddress,
 } from './serverJmapSecurity';
 
 const PORT = Number(process.env.PORT ?? 3000);
@@ -439,7 +444,12 @@ async function resolveSafeTelemetryWriteTarget(
   requested: string
 ): Promise<SafePathResult> {
   const trimmed = requested.trim();
-  if (!trimmed || trimmed.includes('\0') || !trimmed.toLowerCase().endsWith('.jsonl')) {
+  if (
+    !trimmed ||
+    trimmed.includes('\0') ||
+    trimmed.includes(':') ||
+    !trimmed.toLowerCase().endsWith('.jsonl')
+  ) {
     return {
       ok: false,
       status: 400,
@@ -554,44 +564,6 @@ async function resolveSafeTelemetryWriteTarget(
     realPath: candidate,
     relPath: lexicalRel.split(path.sep).join('/'),
   };
-}
-
-async function readBoundedResponseText(res: globalThis.Response, maxBytes: number): Promise<string> {
-  const contentLen = res.headers?.get?.('content-length');
-  if (contentLen) {
-    const parsedLen = Number.parseInt(contentLen, 10);
-    if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
-      await res.body?.cancel?.();
-      throw new Error(`Upstream JMAP response exceeded ${maxBytes} byte safety limit.`);
-    }
-  }
-  if (res.body && typeof res.body.getReader === 'function') {
-    const reader = res.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value) {
-          total += value.byteLength;
-          if (total > maxBytes) {
-            await reader.cancel();
-            throw new Error(`Upstream JMAP response exceeded ${maxBytes} byte safety limit.`);
-          }
-          chunks.push(value);
-        }
-      }
-    } finally {
-      reader.releaseLock();
-    }
-    return Buffer.concat(chunks, total).toString('utf-8');
-  }
-  const buf = Buffer.from(await res.arrayBuffer());
-  if (buf.byteLength > maxBytes) {
-    throw new Error(`Upstream JMAP response exceeded ${maxBytes} byte safety limit.`);
-  }
-  return buf.toString('utf-8');
 }
 
 export interface CreateAppOptions {
@@ -760,7 +732,15 @@ export function createApp(options: CreateAppOptions = {}): Express {
     }
   });
 
-  app.post('/api/jmap-logs/events', auth.requireBearerAuth, async (req: Request, res: Response) => {
+  const telemetryRateLimiter = rateLimit({
+    windowMs: 60_000,
+    limit: 60,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    message: { error: 'Too many telemetry ingestion requests; please slow down.' },
+  });
+
+  app.post('/api/jmap-logs/events', telemetryRateLimiter, auth.requireBearerAuth, async (req: Request, res: Response) => {
     const body = req.body;
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
       res.status(400).json({ error: 'Request body must be a JSON object.' });
@@ -813,9 +793,28 @@ export function createApp(options: CreateAppOptions = {}): Express {
 
     try {
       await prevLock;
-      await fs.mkdir(path.dirname(safeTarget.realPath), { recursive: true });
+      const realRoot = await fs.realpath(workspaceRoot);
+      const safeRelDir = path.dirname(safeTarget.relPath.split('/').join(path.sep));
+      const targetParent = path.resolve(realRoot, safeRelDir === '.' ? '' : safeRelDir);
+      const rootCmp = process.platform === 'win32' ? realRoot.toLowerCase() : realRoot;
+      const parentCmp = process.platform === 'win32' ? targetParent.toLowerCase() : targetParent;
+      if (parentCmp !== rootCmp && !parentCmp.startsWith(rootCmp + path.sep)) {
+        res.status(403).json({ error: 'Telemetry target outside workspace directory is not permitted.' });
+        return;
+      }
+      await fs.mkdir(targetParent, { recursive: true });
+      const realParentAfterMkdir = await fs.realpath(targetParent);
+      if (!isWithinDirectory(realRoot, realParentAfterMkdir)) {
+        res.status(403).json({ error: 'Telemetry target outside workspace directory is not permitted.' });
+        return;
+      }
+      const resolvedTargetFile = path.resolve(realParentAfterMkdir, path.basename(safeTarget.relPath));
+      if (!isWithinDirectory(realRoot, resolvedTargetFile)) {
+        res.status(403).json({ error: 'Telemetry target outside workspace directory is not permitted.' });
+        return;
+      }
       try {
-        const preStat = await fs.lstat(safeTarget.realPath);
+        const preStat = await fs.lstat(resolvedTargetFile);
         if (preStat.isSymbolicLink() || !preStat.isFile()) {
           res.status(403).json({ error: 'Telemetry target cannot be a symbolic link or directory.' });
           return;
@@ -835,7 +834,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
         (fsConstants.O_NOFOLLOW ?? 0);
       let handle: fs.FileHandle | null = null;
       try {
-        handle = await fs.open(safeTarget.realPath, openFlags, 0o600);
+        handle = await fs.open(resolvedTargetFile, openFlags, 0o600);
         const stat = await handle.stat();
         if (!stat.isFile()) {
           res.status(403).json({ error: 'Telemetry target cannot be a symbolic link or directory.' });
@@ -941,6 +940,91 @@ export function createApp(options: CreateAppOptions = {}): Express {
     }
   });
 
+  const pinnedRequest = async (
+    targetUrl: URL,
+    pinnedAddresses: ResolvedJmapAddress[],
+    opts: { method: 'GET' | 'POST'; headers: Record<string, string>; body?: string; maxBytes: number; timeoutMs: number }
+  ): Promise<{ ok: boolean; status: number; text: string }> => {
+    const pinned = pinnedAddresses[0];
+    if (!pinned) {
+      throw new Error('No validated IP address available for upstream JMAP request.');
+    }
+    const isHttps = targetUrl.protocol === 'https:';
+    const hostname = targetUrl.hostname.replace(/^\[|\]$/g, '');
+    const port = targetUrl.port ? Number(targetUrl.port) : isHttps ? 443 : 80;
+    const pathWithQuery = `${targetUrl.pathname}${targetUrl.search}`;
+
+    const pinnedLookup = (
+      _host: string,
+      lookupOpts: { all?: boolean } | ((err: NodeJS.ErrnoException | null, address: string, family: number) => void),
+      maybeCb?: (err: NodeJS.ErrnoException | null, address: string | Array<{ address: string; family: number }>, family?: number) => void
+    ) => {
+      if (typeof lookupOpts === 'function') {
+        lookupOpts(null, pinned.address, pinned.family);
+        return;
+      }
+      if (maybeCb) {
+        if (lookupOpts?.all) {
+          maybeCb(null, [{ address: pinned.address, family: pinned.family }]);
+        } else {
+          maybeCb(null, pinned.address, pinned.family);
+        }
+      }
+    };
+
+    const reqOptions: https.RequestOptions = {
+      protocol: targetUrl.protocol,
+      hostname,
+      port,
+      path: pathWithQuery,
+      method: opts.method,
+      headers: opts.body
+        ? { ...opts.headers, 'Content-Length': String(Buffer.byteLength(opts.body, 'utf-8')) }
+        : opts.headers,
+      timeout: opts.timeoutMs,
+      lookup: pinnedLookup as never,
+      ...(isHttps && net.isIP(hostname) === 0 ? { servername: hostname } : {}),
+    };
+
+    return new Promise((resolve, reject) => {
+      const client = isHttps ? https : http;
+      const req = client.request(reqOptions, (upstreamRes) => {
+        const status = upstreamRes.statusCode ?? 0;
+        if (status >= 300 && status < 400) {
+          upstreamRes.resume();
+          reject(new Error('Upstream JMAP redirects are not permitted.'));
+          return;
+        }
+        const chunks: Buffer[] = [];
+        let total = 0;
+        upstreamRes.on('data', (chunk: Buffer) => {
+          total += chunk.length;
+          if (total > opts.maxBytes) {
+            upstreamRes.destroy(new Error(`Upstream response exceeded ${opts.maxBytes} bytes.`));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        upstreamRes.on('end', () => {
+          resolve({
+            ok: status >= 200 && status < 300,
+            status,
+            text: Buffer.concat(chunks).toString('utf-8'),
+          });
+        });
+        upstreamRes.on('error', reject);
+      });
+      req.on('timeout', () => {
+        req.destroy(new Error('Upstream JMAP request timed out.'));
+      });
+      req.on('error', reject);
+      if (opts.body) {
+        req.write(opts.body, 'utf-8');
+      }
+      req.end();
+    });
+  };
+
   // --- Protected Server-Side JMAP API Proxy Endpoints ---
   app.get('/api/jmap/session', auth.requireBearerAuth, async (_req: Request, res: Response) => {
     if (!jmapToken) {
@@ -959,18 +1043,18 @@ export function createApp(options: CreateAppOptions = {}): Express {
     }
 
     try {
-      const upstream = await fetch(checkedUrl.url.toString(), {
+      const upstream = await pinnedRequest(checkedUrl.url, checkedUrl.pinnedAddresses, {
         method: 'GET',
         headers: {
           Authorization: `Bearer ${jmapToken}`,
           Accept: 'application/json',
           'User-Agent': 'mail2mail/2.3.0 (Backend JMAP Proxy)',
         },
-        redirect: 'error',
-        signal: AbortSignal.timeout(15_000),
+        maxBytes: MAX_UPSTREAM_JMAP_BYTES,
+        timeoutMs: 15_000,
       });
 
-      const rawText = await readBoundedResponseText(upstream, MAX_UPSTREAM_JMAP_BYTES);
+      const rawText = upstream.text;
       if (!upstream.ok) {
         res.status(upstream.status === 401 || upstream.status === 403 ? 502 : upstream.status).json({
           error: redactSensitiveText(
@@ -1057,7 +1141,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
       : ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:mail'];
 
     try {
-      const upstream = await fetch(targetCheck.url.toString(), {
+      const upstream = await pinnedRequest(resolvedTarget.url, resolvedTarget.pinnedAddresses, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${jmapToken}`,
@@ -1069,11 +1153,11 @@ export function createApp(options: CreateAppOptions = {}): Express {
           using: usingCapabilities,
           methodCalls: callsCheck.calls,
         }),
-        redirect: 'error',
-        signal: AbortSignal.timeout(15_000),
+        maxBytes: MAX_UPSTREAM_JMAP_BYTES,
+        timeoutMs: 15_000,
       });
 
-      const rawText = await readBoundedResponseText(upstream, MAX_UPSTREAM_JMAP_BYTES);
+      const rawText = upstream.text;
       if (!upstream.ok) {
         res.status(upstream.status === 401 || upstream.status === 403 ? 502 : upstream.status).json({
           error: redactSensitiveText(

@@ -1197,9 +1197,16 @@ class _Ole2Reader:
             if off + self.sector_size <= len(data):
                 self.fat.extend(struct.unpack_from(f"<{ints_per_sec}I", data, off))
 
-        dir_bytes = self._read_sector_chain(self.first_dir_sector)
+        self.MAX_OLE2_STREAM_BYTES = 64 * 1024 * 1024
+        self.MAX_OLE2_TOTAL_BYTES = 128 * 1024 * 1024
+        self.MAX_OLE2_DIR_ENTRIES = 65_536
+        self._total_bytes_read = 0
+
+        dir_bytes = self._read_sector_chain(self.first_dir_sector, self.MAX_OLE2_DIR_ENTRIES * 128)
         self.entries: List[Dict] = []
         for pos in range(0, len(dir_bytes), 128):
+            if len(self.entries) >= self.MAX_OLE2_DIR_ENTRIES:
+                break
             chunk = dir_bytes[pos : pos + 128]
             if len(chunk) < 128:
                 break
@@ -1223,11 +1230,6 @@ class _Ole2Reader:
                 "start": start_sec,
                 "size": size,
             })
-
-        self.MAX_OLE2_STREAM_BYTES = 64 * 1024 * 1024
-        self.MAX_OLE2_TOTAL_BYTES = 128 * 1024 * 1024
-        self.MAX_OLE2_DIR_ENTRIES = 65_536
-        self._total_bytes_read = 0
 
         self.minifat: List[int] = []
         if self.first_minifat_sector < self.ENDOFCHAIN and self.num_minifat_sectors > 0:

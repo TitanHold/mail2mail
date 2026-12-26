@@ -384,7 +384,7 @@ export function createDefaultBuilderState(
  * Quote a single shell argument for either POSIX (bash/zsh) or Windows PowerShell.
  */
 export function quoteForShell(raw: string, shell: ShellDialect): string {
-  const cleaned = raw.replace(/[\r\n\0]/g, ' ').trim();
+  const cleaned = raw.replace(/[\r\n\0\u0085\u2028\u2029]/g, ' ').trim();
   if (!cleaned) return "''";
   if (shell === 'posix') {
     return shellQuote(cleaned);
@@ -393,7 +393,8 @@ export function quoteForShell(raw: string, shell: ShellDialect): string {
   if (/^[a-zA-Z0-9_./:\\@+-]+$/.test(cleaned)) {
     return cleaned;
   }
-  return `'${cleaned.replace(/'/g, "''")}'`;
+  // Double ASCII ' and Unicode curly single quotes U+2018-U+201B treated as delimiters by PowerShell 5.1.
+  return `'${cleaned.replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&')}'`;
 }
 
 function splitCommaList(raw: string): string[] {

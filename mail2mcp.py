@@ -151,6 +151,75 @@ def classify_mailbox_format(path: str) -> Dict[str, Any]:
     return mail_inspect.classify_mailbox_format(path)
 
 
+_ALLOWED_ROOTS: List[str] = []
+_PROTECTED_ROOTS: List[str] = []
+_FORENSIC_LOCK: bool = False
+
+
+def _is_link_or_junction(path: str) -> bool:
+    if os.path.islink(path):
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    if isjunction is not None and isjunction(path):
+        return True
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    reparse_attr = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+    if os.name == "nt" and (getattr(st, "st_file_attributes", 0) & reparse_attr) != 0:
+        return True
+    return False
+
+
+def _reject_symlink_target(path: str, label: str = "path") -> None:
+    if _is_link_or_junction(path):
+        raise ValueError(f"Refusing to access symlink or junction {label}: {path}")
+
+
+def _atomic_write_text_no_symlink(path: str, content: str, *, newline: str = "\n", prefix: str = ".m2m_mcp_") -> None:
+    _reject_symlink_target(path, "target")
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=prefix, suffix=".tmp", dir=parent or ".")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline=newline) as f:
+            f.write(content)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        _reject_symlink_target(path, "target")
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _safe_remove_no_symlink(path: str) -> None:
+    if _is_link_or_junction(path):
+        raise ValueError(f"Refusing to delete symlink or junction during rollback: {path}")
+    if os.path.isdir(path):
+        shutil.rmtree(path)
+    elif os.path.exists(path):
+        os.remove(path)
+
+
+def _path_is_within(child: str, root: str) -> bool:
+    try:
+        return os.path.commonpath([os.path.realpath(child), os.path.realpath(root)]) == os.path.realpath(root)
+    except ValueError:
+        return False
+
+
 def _safe_cli_path(raw: str, label: str) -> str:
     """Resolve a path to an absolute normalized path so leading '-' cannot inject CLI flags."""
     if not isinstance(raw, str) or not raw.strip() or any(ord(ch) < 32 for ch in raw):
@@ -158,6 +227,10 @@ def _safe_cli_path(raw: str, label: str) -> str:
     resolved = os.path.abspath(os.path.normpath(raw))
     if resolved.startswith("-"):
         raise ValueError(f"Unsafe {label} path cannot start with '-'")
+    if _ALLOWED_ROOTS and not any(_path_is_within(resolved, r) for r in _ALLOWED_ROOTS):
+        raise ValueError(f"Path for {label} is outside configured --allowed-root boundaries")
+    if _PROTECTED_ROOTS and any(_path_is_within(resolved, r) for r in _PROTECTED_ROOTS):
+        raise ValueError(f"Path for {label} is inside a configured --protected-root boundary")
     return resolved
 
 
@@ -254,17 +327,50 @@ def run_audit(
     bates_prefix: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Perform cryptographic forensic audit and Bates numbering."""
-    norm_path = os.path.normpath(path)
+    norm_path = _safe_cli_path(path, "path")
     if not os.path.exists(norm_path):
         raise FileNotFoundError(f"Path does not exist: {path}")
 
+    if output_csv is not None:
+        if not isinstance(output_csv, str):
+            raise ValueError("output_csv must be a string path")
+        output_csv = output_csv.strip() or None
+    csv_path = _safe_cli_path(output_csv, "output_csv") if output_csv else None
+
     total_items = 0
+    failed_count = 0
     total_bytes = 0
     sha256_list: List[str] = []
+    errors: List[Dict[str, Any]] = []
     current_bates = 1000
 
     rows = []
-    for rec in mail_formats.iter_mail_records(norm_path):
+    for rec in mail_formats.iter_mail_records(norm_path, include_errors=True):
+        folder_str = "/".join(rec.folder_parts) if rec.folder_parts else "Inbox"
+        if rec.error is not None:
+            failed_count += 1
+            err_msg = str(rec.error)
+            err_digest = hashlib.sha256(
+                f"ERROR|{folder_str}|{rec.source_name}|{err_msg}".encode("utf-8", errors="replace")
+            ).hexdigest()
+            sha256_list.append(err_digest)
+            errors.append({
+                "folder": folder_str,
+                "source_name": rec.source_name,
+                "error": err_msg,
+            })
+            rows.append({
+                "item_index": total_items + failed_count,
+                "bates_number": "FAILED",
+                "folder": mail_audit.csv_safe_cell(folder_str),
+                "source_name": mail_audit.csv_safe_cell(rec.source_name),
+                "size_bytes": 0,
+                "sha256": err_digest,
+                "status": "FAILED",
+                "error": mail_audit.csv_safe_cell(err_msg),
+            })
+            continue
+
         total_items += 1
         raw = rec.raw_bytes
         size = len(raw)
@@ -275,43 +381,41 @@ def run_audit(
         bates_num = f"{bates_prefix}-{current_bates:07d}" if bates_prefix else "N/A"
         current_bates += 1
 
-        folder_str = "/".join(rec.folder_parts) if rec.folder_parts else "Inbox"
         rows.append({
-            "item_index": total_items,
+            "item_index": total_items + failed_count,
             "bates_number": mail_audit.csv_safe_cell(bates_num),
             "folder": mail_audit.csv_safe_cell(folder_str),
             "source_name": mail_audit.csv_safe_cell(rec.source_name),
             "size_bytes": size,
             "sha256": digest,
+            "status": "OK",
+            "error": "",
         })
 
     combined_hash = hashlib.sha256("".join(sha256_list).encode("ascii")).hexdigest() if sha256_list else ""
-    bates_start = rows[0]["bates_number"] if rows and bates_prefix else "N/A"
-    bates_end = rows[-1]["bates_number"] if rows and bates_prefix else "N/A"
+    valid_rows = [r for r in rows if r["status"] == "OK"]
+    bates_start = valid_rows[0]["bates_number"] if valid_rows and bates_prefix else "N/A"
+    bates_end = valid_rows[-1]["bates_number"] if valid_rows and bates_prefix else "N/A"
 
-    if output_csv is not None:
-        if not isinstance(output_csv, str):
-            raise ValueError("output_csv must be a string path")
-        output_csv = output_csv.strip() or None
-
-    if output_csv:
-        csv_path = os.path.normpath(output_csv)
-        if os.path.dirname(csv_path):
-            os.makedirs(os.path.dirname(os.path.abspath(csv_path)), exist_ok=True)
-        with open(csv_path, "w", newline="", encoding="utf-8") as f:
-            writer = csv.DictWriter(
-                f,
-                fieldnames=["item_index", "bates_number", "folder", "source_name", "size_bytes", "sha256"],
-            )
-            writer.writeheader()
-            writer.writerows(rows)
+    if csv_path:
+        import io
+        buf = io.StringIO()
+        writer = csv.DictWriter(
+            buf,
+            fieldnames=["item_index", "bates_number", "folder", "source_name", "size_bytes", "sha256", "status", "error"],
+        )
+        writer.writeheader()
+        writer.writerows(rows)
+        _atomic_write_text_no_symlink(csv_path, buf.getvalue(), newline="", prefix=".m2m_audit_")
 
     return {
-        "status": "success",
+        "status": "partial" if failed_count > 0 else "success",
         "case_number": case_number,
         "examiner": examiner,
         "path": norm_path,
         "total_items": total_items,
+        "failed_count": failed_count,
+        "errors": errors,
         "total_size_bytes": total_bytes,
         "total_size_human": f"{total_bytes / (1024 * 1024):.2f} MB",
         "root_sha256": combined_hash,
@@ -1301,11 +1405,10 @@ def _execute_rollback(snapshot: Dict[str, Any], dry_run: bool) -> Dict[str, Any]
 
         if not dry_run:
             if csv_existed:
-                with open(norm_csv, "w", encoding="utf-8") as f:
-                    f.write(previous_csv_text)
+                _atomic_write_text_no_symlink(norm_csv, previous_csv_text, prefix=".m2m_rb_csv_")
             else:
-                if os.path.exists(norm_csv):
-                    os.remove(norm_csv)
+                if os.path.exists(norm_csv) or _is_link_or_junction(norm_csv):
+                    _safe_remove_no_symlink(norm_csv)
                 parent_dir = os.path.dirname(norm_csv)
                 if not parent_existed and parent_dir and os.path.isdir(parent_dir) and not os.listdir(parent_dir):
                     os.rmdir(parent_dir)
@@ -1334,10 +1437,7 @@ def _execute_rollback(snapshot: Dict[str, Any], dry_run: bool) -> Dict[str, Any]
         if not dry_run:
             for entry in safe_entries:
                 target_entry = os.path.join(norm_dir, entry)
-                if os.path.isdir(target_entry):
-                    shutil.rmtree(target_entry)
-                elif os.path.exists(target_entry):
-                    os.remove(target_entry)
+                _safe_remove_no_symlink(target_entry)
             if not dir_existed and os.path.isdir(norm_dir) and not os.listdir(norm_dir):
                 os.rmdir(norm_dir)
 
@@ -1357,10 +1457,7 @@ def _execute_rollback(snapshot: Dict[str, Any], dry_run: bool) -> Dict[str, Any]
         safe_targets = [_safe_cli_path(t, "created_targets[]") for t in created_targets]
         if not dry_run:
             for target_path in safe_targets:
-                if os.path.isdir(target_path):
-                    shutil.rmtree(target_path)
-                elif os.path.exists(target_path):
-                    os.remove(target_path)
+                _safe_remove_no_symlink(target_path)
         return {
             "status": "dry_run" if dry_run else "rolled_back",
             "action": action,
@@ -1381,11 +1478,10 @@ def _execute_rollback(snapshot: Dict[str, Any], dry_run: bool) -> Dict[str, Any]
 
         if not dry_run:
             if csv_existed:
-                with open(norm_csv, "w", encoding="utf-8") as f:
-                    f.write(previous_csv_text)
+                _atomic_write_text_no_symlink(norm_csv, previous_csv_text, prefix=".m2m_rb_csv_")
             else:
-                if os.path.exists(norm_csv):
-                    os.remove(norm_csv)
+                if os.path.exists(norm_csv) or _is_link_or_junction(norm_csv):
+                    _safe_remove_no_symlink(norm_csv)
                 parent_dir = os.path.dirname(norm_csv)
                 if not parent_existed and parent_dir and os.path.isdir(parent_dir) and not os.listdir(parent_dir):
                     os.rmdir(parent_dir)
@@ -2112,10 +2208,14 @@ def run_stdio_server(
 
 
 def _parse_cli_args(args: List[str]) -> Tuple[bool, bool, Optional[str]]:
-    """Parse CLI policy and rollback persistence flags."""
+    """Parse CLI policy, root-containment, and rollback persistence flags."""
+    global _ALLOWED_ROOTS, _PROTECTED_ROOTS, _FORENSIC_LOCK
     allow_mutating = False
     dry_run_only = False
     rollback_dir: Optional[str] = None
+    allowed_roots: List[str] = []
+    protected_roots: List[str] = []
+    forensic_lock = False
     idx = 0
     while idx < len(args):
         arg = args[idx]
@@ -2123,6 +2223,8 @@ def _parse_cli_args(args: List[str]) -> Tuple[bool, bool, Optional[str]]:
             allow_mutating = True
         elif arg == "--dry-run-only":
             dry_run_only = True
+        elif arg == "--forensic-lock":
+            forensic_lock = True
         elif arg == "--rollback-dir":
             if idx + 1 >= len(args) or not args[idx + 1].strip():
                 raise ValueError("--rollback-dir requires a non-empty directory path")
@@ -2133,7 +2235,32 @@ def _parse_cli_args(args: List[str]) -> Tuple[bool, bool, Optional[str]]:
             if not val.strip():
                 raise ValueError("--rollback-dir requires a non-empty directory path")
             rollback_dir = val
+        elif arg == "--allowed-root":
+            if idx + 1 >= len(args) or not args[idx + 1].strip():
+                raise ValueError("--allowed-root requires a non-empty directory path")
+            allowed_roots.append(os.path.abspath(args[idx + 1]))
+            idx += 1
+        elif arg.startswith("--allowed-root="):
+            val = arg.split("=", 1)[1]
+            if not val.strip():
+                raise ValueError("--allowed-root requires a non-empty directory path")
+            allowed_roots.append(os.path.abspath(val))
+        elif arg == "--protected-root":
+            if idx + 1 >= len(args) or not args[idx + 1].strip():
+                raise ValueError("--protected-root requires a non-empty directory path")
+            protected_roots.append(os.path.abspath(args[idx + 1]))
+            idx += 1
+        elif arg.startswith("--protected-root="):
+            val = arg.split("=", 1)[1]
+            if not val.strip():
+                raise ValueError("--protected-root requires a non-empty directory path")
+            protected_roots.append(os.path.abspath(val))
         idx += 1
+    _ALLOWED_ROOTS = allowed_roots
+    _PROTECTED_ROOTS = protected_roots
+    _FORENSIC_LOCK = forensic_lock
+    if forensic_lock:
+        dry_run_only = True
     return allow_mutating, dry_run_only, rollback_dir
 
 
@@ -2150,6 +2277,9 @@ def main(argv: Optional[List[str]] = None) -> None:
             "  python mail2mcp.py                        Run stdio JSON-RPC server (ReadOnlyOnly default)\n"
             "  python mail2mcp.py --dry-run-only         Allow read-only tools and dry_run=true previews only\n"
             "  python mail2mcp.py --allow-mutating       Permit disk-writing tools with confirm_destructive=true\n"
+            "  python mail2mcp.py --allowed-root <PATH>  Restrict all tool paths to configured workspace root(s)\n"
+            "  python mail2mcp.py --protected-root <PATH> Block access inside protected root(s)\n"
+            "  python mail2mcp.py --forensic-lock        Force fail-closed dry-run-only read-only lock\n"
             "  python mail2mcp.py --rollback-dir <PATH>  Persist live rollback snapshots for cross-process consumption\n"
             "  python mail2mcp.py --tools                Print tool schemas in JSON format\n"
         )

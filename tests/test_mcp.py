@@ -451,6 +451,56 @@ class TestMail2Mcp(unittest.TestCase):
             self.assertTrue(rows[0]["folder"].startswith("'="))
             self.assertTrue(rows[0]["source_name"].startswith("'+"))
 
+    def test_run_audit_accounts_for_error_records_in_manifest(self):
+        import mail_formats
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src_root = os.path.join(tmpdir, "src")
+            os.makedirs(src_root, exist_ok=True)
+            csv_path = os.path.join(tmpdir, "audit_partial.csv")
+            ok_rec = mail_formats.MailRecord(
+                raw_bytes=b"From: a@b.com\r\nSubject: OK\r\n\r\nHello",
+                folder_parts=["Inbox"],
+                source_name="ok.eml",
+            )
+            err_rec = mail_formats.MailRecord(
+                raw_bytes=b"",
+                folder_parts=["Inbox"],
+                source_name="corrupt.eml",
+                error="truncated archive member",
+            )
+            with patch("mail2mcp.mail_formats.iter_mail_records", return_value=iter([ok_rec, err_rec])):
+                res = mail2mcp.run_audit(src_root, output_csv=csv_path, bates_prefix="EX")
+            self.assertEqual(res["status"], "partial")
+            self.assertEqual(res["total_items"], 1)
+            self.assertEqual(res["failed_count"], 1)
+            self.assertEqual(len(res["errors"]), 1)
+            self.assertEqual(res["errors"][0]["source_name"], "corrupt.eml")
+            import csv
+            with open(csv_path, "r", encoding="utf-8", newline="") as f:
+                rows = list(csv.DictReader(f))
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[0]["status"], "OK")
+            self.assertEqual(rows[1]["status"], "FAILED")
+            self.assertEqual(rows[1]["bates_number"], "FAILED")
+            self.assertIn("truncated archive member", rows[1]["error"])
+
+    def test_run_audit_rejects_symlink_output_csv(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src_root = os.path.join(tmpdir, "src")
+            os.makedirs(src_root, exist_ok=True)
+            target = os.path.join(tmpdir, "target.txt")
+            with open(target, "w", encoding="utf-8") as f:
+                f.write("KEEP")
+            link = os.path.join(tmpdir, "audit.csv")
+            try:
+                os.symlink(target, link)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks unavailable in this environment")
+            with self.assertRaises(ValueError):
+                mail2mcp.run_audit(src_root, output_csv=link)
+            with open(target, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), "KEEP")
+
     def test_handle_jsonrpc_and_stdio_guard_non_dict_payloads_and_params(self):
         # Non-dict JSON payloads must return -32600 instead of raising AttributeError
         for bad_payload in ([1, 2, 3], 42, "hello", None, True):

@@ -36,6 +36,7 @@ import os
 import re
 import sys
 import time
+import zlib
 from datetime import datetime, timezone
 from email import policy
 from email.parser import BytesHeaderParser, BytesParser
@@ -218,7 +219,8 @@ def _read_mbox_payload_digests(path: str, into: Dict[str, List[str]]) -> None:
                     current.update(line)
         if current is not None:
             into.setdefault(current.hexdigest(), []).append(path)
-    except (OSError, EOFError, lzma.LZMAError, ValueError):
+    except (OSError, EOFError, lzma.LZMAError, zlib.error, ValueError) as exc:
+        sys.stderr.write(f"[WARN] Corrupt or unreadable existing mbox '{path}' during dedup scan: {exc}\n")
         return
 
 
@@ -236,6 +238,7 @@ class MboxWriterPool:
         self._states: Dict[str, Dict] = {}
         self._open_order: List[str] = []
         self._existing: Dict[str, Dict[str, List[str]]] = {}
+        self._close_errors: List[Tuple[str, Exception]] = []
 
     def take_existing(self, target_path: str, entry_bytes: bytes) -> Optional[str]:
         """In append mode, return the file that already holds this exact entry, if any.
@@ -273,14 +276,16 @@ class MboxWriterPool:
 
     def _close_handle(self, norm_key: str) -> None:
         state = self._states.get(norm_key)
-        if state and state.get("fh") is not None:
-            try:
-                state["fh"].close()
-            except Exception:
-                pass
-            state["fh"] = None
         if norm_key in self._open_order:
             self._open_order.remove(norm_key)
+        if state and state.get("fh") is not None:
+            fh = state["fh"]
+            state["fh"] = None
+            try:
+                fh.close()
+            except Exception as exc:
+                self._close_errors.append((state["path"], exc))
+                raise
 
     def _ensure_open_fh(self, norm_key: str, state: Dict, mode: str):
         if state.get("fh") is not None:
@@ -293,11 +298,13 @@ class MboxWriterPool:
             oldest_key = self._open_order.pop(0)
             oldest_state = self._states.get(oldest_key)
             if oldest_state and oldest_state.get("fh") is not None:
-                try:
-                    oldest_state["fh"].close()
-                except Exception:
-                    pass
+                fh = oldest_state["fh"]
                 oldest_state["fh"] = None
+                try:
+                    fh.close()
+                except Exception as exc:
+                    self._close_errors.append((oldest_state["path"], exc))
+                    raise
 
         fh = _open_mbox_stream(state["path"], mode=mode)
         state["fh"] = fh
@@ -337,15 +344,21 @@ class MboxWriterPool:
 
     def close_all(self) -> List[str]:
         paths = []
+        close_errors = list(self._close_errors)
+        self._close_errors.clear()
         for state in self._states.values():
             paths.append(state["path"])
             if state.get("fh") is not None:
-                try:
-                    state["fh"].close()
-                except Exception:
-                    pass
+                fh = state["fh"]
                 state["fh"] = None
+                try:
+                    fh.close()
+                except Exception as exc:
+                    close_errors.append((state["path"], exc))
         self._open_order.clear()
+        if close_errors:
+            summary = "; ".join(f"{p}: {e}" for p, e in close_errors)
+            raise OSError(f"Failed closing one or more mbox output handle(s): {summary}")
         return paths
 
 
