@@ -15,13 +15,17 @@ function hasControlCharsOrWhitespace(value: string): boolean {
   return false;
 }
 
-const COMPARE_KEY = crypto.randomBytes(32);
-
 export function constantTimeEqual(a: string, b: string): boolean {
-  // Keyed HMAC with a per-process random key avoids unkeyed hash alerts and hides token length.
-  const digestA = crypto.createHmac('sha256', COMPARE_KEY).update(a, 'utf8').digest();
-  const digestB = crypto.createHmac('sha256', COMPARE_KEY).update(b, 'utf8').digest();
-  return crypto.timingSafeEqual(digestA, digestB);
+  // High-entropy Bearer API token comparison using constant-time byte compare (no password hash needed).
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  const maxLen = Math.max(bufA.length, bufB.length, 1);
+  const paddedA = Buffer.alloc(maxLen);
+  const paddedB = Buffer.alloc(maxLen);
+  bufA.copy(paddedA);
+  bufB.copy(paddedB);
+  const bytesEqual = crypto.timingSafeEqual(paddedA, paddedB);
+  return bytesEqual && bufA.length === bufB.length;
 }
 
 export function extractBearerToken(headerValue: string | undefined): string | null {

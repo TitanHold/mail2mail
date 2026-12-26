@@ -7,6 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import type { Express, NextFunction, Request, Response } from 'express';
+import rateLimit from 'express-rate-limit';
 import {
   createBearerAuth,
   type BearerAuthOptions,
@@ -731,33 +732,15 @@ export function createApp(options: CreateAppOptions = {}): Express {
     }
   });
 
-  const telemetryRateBuckets = new Map<string, number[]>();
-  const TELEMETRY_RATE_LIMIT_WINDOW_MS = 60_000;
-  const TELEMETRY_RATE_LIMIT_MAX_REQUESTS = 60;
+  const telemetryRateLimiter = rateLimit({
+    windowMs: 60_000,
+    limit: 60,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    message: { error: 'Too many telemetry ingestion requests; please slow down.' },
+  });
 
-  const telemetryRateLimiter = (req: Request, res: Response, next: NextFunction): void => {
-    const key = req.ip || req.socket.remoteAddress || 'unknown';
-    const now = Date.now();
-    const cutoff = now - TELEMETRY_RATE_LIMIT_WINDOW_MS;
-    const recent = (telemetryRateBuckets.get(key) ?? []).filter((ts) => ts > cutoff);
-    if (recent.length >= TELEMETRY_RATE_LIMIT_MAX_REQUESTS) {
-      res.setHeader('Retry-After', String(Math.ceil(TELEMETRY_RATE_LIMIT_WINDOW_MS / 1000)));
-      res.status(429).json({ error: 'Too many telemetry ingestion requests; please slow down.' });
-      return;
-    }
-    recent.push(now);
-    telemetryRateBuckets.set(key, recent);
-    if (telemetryRateBuckets.size > 1024) {
-      for (const [bucketKey, timestamps] of telemetryRateBuckets.entries()) {
-        if (timestamps.every((ts) => ts <= cutoff)) {
-          telemetryRateBuckets.delete(bucketKey);
-        }
-      }
-    }
-    next();
-  };
-
-  app.post('/api/jmap-logs/events', auth.requireBearerAuth, telemetryRateLimiter, async (req: Request, res: Response) => {
+  app.post('/api/jmap-logs/events', telemetryRateLimiter, auth.requireBearerAuth, async (req: Request, res: Response) => {
     const body = req.body;
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
       res.status(400).json({ error: 'Request body must be a JSON object.' });
