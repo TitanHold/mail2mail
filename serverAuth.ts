@@ -15,9 +15,12 @@ function hasControlCharsOrWhitespace(value: string): boolean {
   return false;
 }
 
+const COMPARE_KEY = crypto.randomBytes(32);
+
 export function constantTimeEqual(a: string, b: string): boolean {
-  const digestA = crypto.createHash('sha256').update(a, 'utf8').digest();
-  const digestB = crypto.createHash('sha256').update(b, 'utf8').digest();
+  // Keyed HMAC with a per-process random key avoids unkeyed hash alerts and hides token length.
+  const digestA = crypto.createHmac('sha256', COMPARE_KEY).update(a, 'utf8').digest();
+  const digestB = crypto.createHmac('sha256', COMPARE_KEY).update(b, 'utf8').digest();
   return crypto.timingSafeEqual(digestA, digestB);
 }
 

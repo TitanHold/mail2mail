@@ -731,7 +731,33 @@ export function createApp(options: CreateAppOptions = {}): Express {
     }
   });
 
-  app.post('/api/jmap-logs/events', auth.requireBearerAuth, async (req: Request, res: Response) => {
+  const telemetryRateBuckets = new Map<string, number[]>();
+  const TELEMETRY_RATE_LIMIT_WINDOW_MS = 60_000;
+  const TELEMETRY_RATE_LIMIT_MAX_REQUESTS = 60;
+
+  const telemetryRateLimiter = (req: Request, res: Response, next: NextFunction): void => {
+    const key = req.ip || req.socket.remoteAddress || 'unknown';
+    const now = Date.now();
+    const cutoff = now - TELEMETRY_RATE_LIMIT_WINDOW_MS;
+    const recent = (telemetryRateBuckets.get(key) ?? []).filter((ts) => ts > cutoff);
+    if (recent.length >= TELEMETRY_RATE_LIMIT_MAX_REQUESTS) {
+      res.setHeader('Retry-After', String(Math.ceil(TELEMETRY_RATE_LIMIT_WINDOW_MS / 1000)));
+      res.status(429).json({ error: 'Too many telemetry ingestion requests; please slow down.' });
+      return;
+    }
+    recent.push(now);
+    telemetryRateBuckets.set(key, recent);
+    if (telemetryRateBuckets.size > 1024) {
+      for (const [bucketKey, timestamps] of telemetryRateBuckets.entries()) {
+        if (timestamps.every((ts) => ts <= cutoff)) {
+          telemetryRateBuckets.delete(bucketKey);
+        }
+      }
+    }
+    next();
+  };
+
+  app.post('/api/jmap-logs/events', auth.requireBearerAuth, telemetryRateLimiter, async (req: Request, res: Response) => {
     const body = req.body;
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
       res.status(400).json({ error: 'Request body must be a JSON object.' });
@@ -784,16 +810,28 @@ export function createApp(options: CreateAppOptions = {}): Express {
 
     try {
       await prevLock;
-      const targetParent = path.dirname(safeTarget.realPath);
+      const realRoot = await fs.realpath(workspaceRoot);
+      const safeRelDir = path.dirname(safeTarget.relPath.split('/').join(path.sep));
+      const targetParent = path.resolve(realRoot, safeRelDir === '.' ? '' : safeRelDir);
+      const rootCmp = process.platform === 'win32' ? realRoot.toLowerCase() : realRoot;
+      const parentCmp = process.platform === 'win32' ? targetParent.toLowerCase() : targetParent;
+      if (parentCmp !== rootCmp && !parentCmp.startsWith(rootCmp + path.sep)) {
+        res.status(403).json({ error: 'Telemetry target outside workspace directory is not permitted.' });
+        return;
+      }
       await fs.mkdir(targetParent, { recursive: true });
-      const realRootAfterMkdir = await fs.realpath(workspaceRoot);
       const realParentAfterMkdir = await fs.realpath(targetParent);
-      if (!isWithinDirectory(realRootAfterMkdir, realParentAfterMkdir)) {
+      if (!isWithinDirectory(realRoot, realParentAfterMkdir)) {
+        res.status(403).json({ error: 'Telemetry target outside workspace directory is not permitted.' });
+        return;
+      }
+      const resolvedTargetFile = path.resolve(realParentAfterMkdir, path.basename(safeTarget.relPath));
+      if (!isWithinDirectory(realRoot, resolvedTargetFile)) {
         res.status(403).json({ error: 'Telemetry target outside workspace directory is not permitted.' });
         return;
       }
       try {
-        const preStat = await fs.lstat(safeTarget.realPath);
+        const preStat = await fs.lstat(resolvedTargetFile);
         if (preStat.isSymbolicLink() || !preStat.isFile()) {
           res.status(403).json({ error: 'Telemetry target cannot be a symbolic link or directory.' });
           return;
@@ -813,7 +851,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
         (fsConstants.O_NOFOLLOW ?? 0);
       let handle: fs.FileHandle | null = null;
       try {
-        handle = await fs.open(safeTarget.realPath, openFlags, 0o600);
+        handle = await fs.open(resolvedTargetFile, openFlags, 0o600);
         const stat = await handle.stat();
         if (!stat.isFile()) {
           res.status(403).json({ error: 'Telemetry target cannot be a symbolic link or directory.' });
