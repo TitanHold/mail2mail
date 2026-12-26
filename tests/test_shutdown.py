@@ -55,6 +55,9 @@ class TestShutdownController(unittest.TestCase):
         with mock.patch("mail_shutdown.os._exit") as fake_exit, \
                 mock.patch("sys.stderr"):
             controller._handle_signal(signal.SIGTERM, None)
+            # Graceful callbacks are deferred out of signal context to avoid self-deadlock.
+            self.assertEqual((graceful, forced), ([], []))
+            self.assertTrue(controller.is_interrupted)
             self.assertEqual((graceful, forced), ([True], []))
             fake_exit.assert_not_called()
             controller._handle_signal(signal.SIGTERM, None)

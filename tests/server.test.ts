@@ -863,3 +863,59 @@ test('mixed-case IGNORED_DIRS (SRC, Tests, Node_Modules) are excluded from disco
     await fs.rm(tempRoot, { recursive: true, force: true });
   }
 });
+
+test('SSRF validator blocks 6to4, Teredo, benchmarking, ORCHID, docs, and site-local IPv6 plus ADS telemetry paths', async () => {
+  const { resolveAndValidateUpstreamJmapUrl } = await import('../serverJmapSecurity');
+  const blockedIpv6 = [
+    '2002:a9fe:a9fe::1',
+    '2001::1',
+    '2001:2::1',
+    '2001:10::1',
+    '2001:20::1',
+    '2001:db8::1',
+    'fec0::1',
+    '64:ff9b:1::1',
+  ];
+  for (const addr of blockedIpv6) {
+    const res = await resolveAndValidateUpstreamJmapUrl('https://jmap.example.test/.well-known/jmap', {
+      lookup: async () => [{ address: addr, family: 6 }],
+    });
+    assert.equal(res.ok, false, `expected ${addr} to be blocked`);
+  }
+
+  const okRes = await resolveAndValidateUpstreamJmapUrl('https://jmap.example.test/.well-known/jmap', {
+    lookup: async () => [{ address: '1.1.1.1', family: 4 }],
+  });
+  assert.equal(okRes.ok, true);
+  if (okRes.ok) {
+    assert.deepEqual(okRes.pinnedAddresses, [{ address: '1.1.1.1', family: 4 }]);
+  }
+
+  const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'mail2mail-ads-'));
+  const apiToken = 'test-ads-token-1234567890';
+  const app = createApp({ workspaceRoot: tempRoot, auth: { apiToken } });
+  const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const addr = server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  try {
+    const res = await fetch(`${baseUrl}/api/jmap-logs/events`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiToken}`,
+      },
+      body: JSON.stringify({
+        targetFile: 'samples/jmap_logs/legit.jsonl:hidden.jsonl',
+        events: [{ event: 'api_call' }],
+      }),
+    });
+    assert.equal(res.status, 400);
+  } finally {
+    await new Promise<void>((resolve, reject) => {
+      server.close((err) => (err ? reject(err) : resolve()));
+    });
+    await fs.rm(tempRoot, { recursive: true, force: true });
+  }
+});

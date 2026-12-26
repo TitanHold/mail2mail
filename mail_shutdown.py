@@ -50,15 +50,47 @@ class ShutdownController:
         self._lock = threading.Lock()
         self._orig_termios: Any = None
         self._tty_fd: Optional[int] = None
+        self._pending_notify = False
+        self._notified = False
+        self._pending_sig_name: str = ""
 
     @classmethod
     def get_active(cls) -> Optional[ShutdownController]:
         """Return the currently installed active shutdown controller, if any."""
         return cls._active_instance
 
+    def _flush_pending_notification(self) -> None:
+        """Emit deferred signal message, log entry, and callbacks safely outside signal context."""
+        if not self._pending_notify:
+            return
+        with self._lock:
+            if not self._pending_notify or self._notified:
+                return
+            self._pending_notify = False
+            self._notified = True
+            sig_name = self._pending_sig_name or self._interruption_reason or "Signal"
+        msg = (
+            f"\n\n[!] Interruption signal received: {sig_name}.\n"
+            f"[!] Gracefully pausing and stopping conversion...\n"
+            f"[!] Completing in-flight message and flushing state... (Press Ctrl+C again to force exit immediately)\n"
+        )
+        try:
+            sys.stderr.write(msg)
+            sys.stderr.flush()
+        except Exception:
+            pass
+        if self.logger:
+            try:
+                self.logger.warn(f"Interruption signal received: {sig_name}. Halting conversion gracefully.")
+            except Exception:
+                pass
+        self._run_callbacks()
+
     @property
     def is_interrupted(self) -> bool:
         """True if shutdown or early exit has been requested."""
+        if self._pending_notify:
+            self._flush_pending_notification()
         return self._is_interrupted
 
     @property
@@ -193,53 +225,40 @@ class ShutdownController:
         self.restore()
 
     def _handle_signal(self, sig: int, frame: Any) -> None:
-        """Main signal dispatcher."""
+        """Async-signal-safe dispatcher: avoids locks, logging, buffered I/O, and callbacks."""
         sig_name = "SIGINT (Ctrl+C)" if sig == getattr(signal, "SIGINT", -1) else (
             "SIGTERM" if sig == getattr(signal, "SIGTERM", -2) else (
                 "SIGBREAK (Ctrl+Break)" if sig == getattr(signal, "SIGBREAK", -3) else f"Signal {sig}"
             )
         )
 
-        with self._lock:
-            self._interrupt_count += 1
-            count = self._interrupt_count
+        # Avoid non-reentrant locks, buffered stderr writes, logging, and callbacks inside signal context.
+        self._interrupt_count += 1
+        count = self._interrupt_count
 
         if count == 1:
-            self._is_interrupted = True
             self._interruption_reason = sig_name
-
-            msg = (
-                f"\n\n[!] Interruption signal received: {sig_name}.\n"
-                f"[!] Gracefully pausing and stopping conversion...\n"
-                f"[!] Completing in-flight message and flushing state... (Press Ctrl+C again to force exit immediately)\n"
-            )
+            self._pending_sig_name = sig_name
+            self._is_interrupted = True
+            self._pending_notify = True
             try:
-                sys.stderr.write(msg)
-                sys.stderr.flush()
-            except Exception:
+                os.write(
+                    2,
+                    b"\n[!] Interruption requested; finishing in-flight item (press Ctrl+C again to force exit).\n",
+                )
+            except OSError:
                 pass
-
-            if self.logger:
-                try:
-                    self.logger.warn(f"Interruption signal received: {sig_name}. Halting conversion gracefully.")
-                except Exception:
-                    pass
-
-            self._run_callbacks()
-
         elif count >= 2:
-            # Second signal -> immediate force termination
+            # Second signal -> immediate force termination using only low-level fd write
             self._restore_posix_termios()
             for cb in list(self._force_callbacks):
                 try:
                     cb()
                 except Exception:
                     pass
-            emergency_msg = "\n[!] Force termination requested by user. Aborting process immediately.\n"
             try:
-                sys.stderr.write(emergency_msg)
-                sys.stderr.flush()
-            except Exception:
+                os.write(2, b"\n[!] Force termination requested. Aborting immediately.\n")
+            except OSError:
                 pass
             os._exit(130)
 

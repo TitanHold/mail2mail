@@ -205,8 +205,11 @@ if ($res -eq [System.Windows.Forms.DialogResult]::OK) {{
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps_script],
             capture_output=True,
             text=True,
+            timeout=300,
             check=False,
         )
+        if res.returncode != 0:
+            return None
         out = res.stdout.strip()
         if not out:
             return None
@@ -240,8 +243,11 @@ if ($res -eq [System.Windows.Forms.DialogResult]::OK) {{
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps_script],
             capture_output=True,
             text=True,
+            timeout=300,
             check=False,
         )
+        if res.returncode != 0:
+            return None
         out = res.stdout.strip()
         return out if out else None
     except Exception:
@@ -275,8 +281,11 @@ if ($res -eq [System.Windows.Forms.DialogResult]::OK) {{
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps_script],
             capture_output=True,
             text=True,
+            timeout=300,
             check=False,
         )
+        if res.returncode != 0:
+            return None
         out = res.stdout.strip()
         return out if out else None
     except Exception:
@@ -454,7 +463,8 @@ def _linux_pick_save_file(
 
     kdialog = shutil.which("kdialog")
     if kdialog:
-        cmd = [kdialog, "--title", title, "--getsavefilename", start_path]
+        safe_start = os.path.abspath(start_path) if start_path else os.path.abspath(".")
+        cmd = [kdialog, "--title", title, "--getsavefilename", safe_start]
         try:
             res = subprocess.run(cmd, capture_output=True, text=True, check=False)
             out = res.stdout.strip()

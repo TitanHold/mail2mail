@@ -886,18 +886,24 @@ class PstRouter:
         if path and root:
             self.open_roots[normcasepath(path)] = root
 
-    def _detach_path(self, path: Optional[str]) -> None:
+    def _detach_path(self, path: Optional[str]) -> bool:
         if not path:
-            return
+            return True
         key = normcasepath(path)
-        root = self.open_roots.pop(key, None)
-        if root is not None:
-            for _attempt in range(3):
-                try:
-                    self.ns.RemoveStore(root)
-                    break
-                except Exception:
-                    time.sleep(0.2)
+        root = self.open_roots.get(key)
+        if root is None:
+            return True
+        last_exc: Optional[Exception] = None
+        for _attempt in range(3):
+            try:
+                self.ns.RemoveStore(root)
+                self.open_roots.pop(key, None)
+                return True
+            except Exception as exc:
+                last_exc = exc
+                time.sleep(0.2)
+        sys.stderr.write(f"[WARN] Failed to detach PST store '{path}' from Outlook: {last_exc}\n")
+        return False
 
     def _initial_existing_bytes(self, desired_path: str) -> int:
         if not self.overwrite and os.path.isfile(desired_path):
@@ -973,14 +979,17 @@ class PstRouter:
                 s.update({"store": store, "root": root, "path": actual})
         return store, root, actual
 
-    def close_all(self) -> None:
-        """Detach all open PST stores tracked by this router."""
+    def close_all(self) -> List[str]:
+        """Detach all open PST stores tracked by this router; returns paths that failed to detach."""
+        failed: List[str] = []
         for key, root in list(self.open_roots.items()):
             try:
                 self.ns.RemoveStore(root)
-            except Exception:
-                pass
-            self.open_roots.pop(key, None)
+                self.open_roots.pop(key, None)
+            except Exception as exc:
+                sys.stderr.write(f"[WARN] Failed to detach PST store '{key}' during close_all: {exc}\n")
+                failed.append(key)
+        return failed
 
 
 def estimate_source_bytes(src_path: str) -> int:

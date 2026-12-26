@@ -164,7 +164,7 @@ class TestFilePicker(unittest.TestCase):
             'dir\\\\name\\"q  end',
         )
 
-        mock_proc = MagicMock(stdout="C:\\Mail\\picked.pst\n")
+        mock_proc = MagicMock(stdout="C:\\Mail\\picked.pst\n", returncode=0)
         with patch("file_picker.subprocess.run", return_value=mock_proc) as mock_run:
             res = file_picker._powershell_pick_file(
                 title="Bob's\nMail';Start-Process calc;#",

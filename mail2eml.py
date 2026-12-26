@@ -98,9 +98,13 @@ def _existing_eml_digests(dest_folder: str) -> Dict[str, List[str]]:
             continue
         path = os.path.join(dest_folder, fn)
         try:
+            h = hashlib.sha256()
             with open(win_long_path(path), "rb") as f:
-                digest = hashlib.sha256(f.read()).hexdigest()
-        except OSError:
+                for chunk in iter(lambda: f.read(65536), b""):
+                    h.update(chunk)
+            digest = h.hexdigest()
+        except OSError as exc:
+            sys.stderr.write(f"[WARN] Skipping unreadable existing .eml '{path}' during dedup scan: {exc}\n")
             continue
         digests.setdefault(digest, []).append(path)
     return digests
@@ -487,15 +491,25 @@ def export_to_eml(
                 fname = unique_eml_name(i, msg)
 
             dest_path = os.path.join(dest_dir, fname)
-            if os.path.exists(win_long_path(dest_path)):
-                base_fname, ext = os.path.splitext(fname)
-                counter = 1
-                while os.path.exists(win_long_path(os.path.join(dest_dir, f"{base_fname}_{counter}{ext}"))):
-                    counter += 1
-                dest_path = os.path.join(dest_dir, f"{base_fname}_{counter}{ext}")
-
+            base_fname, ext = os.path.splitext(fname)
+            open_flags = (
+                os.O_WRONLY
+                | os.O_CREAT
+                | os.O_EXCL
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_BINARY", 0)
+            )
+            counter = 0
             try:
-                with open(win_long_path(dest_path), "wb") as f:
+                while True:
+                    candidate = dest_path if counter == 0 else os.path.join(dest_dir, f"{base_fname}_{counter}{ext}")
+                    try:
+                        fd = os.open(win_long_path(candidate), open_flags, 0o600)
+                        dest_path = candidate
+                        break
+                    except FileExistsError:
+                        counter += 1
+                with os.fdopen(fd, "wb") as f:
                     f.write(out_bytes)
                 dir_counts[dest_dir] = c + 1
                 dir_bytes[dest_dir] = b + size

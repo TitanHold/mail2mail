@@ -154,10 +154,38 @@ function isBlockedIpv6(rawIp: string): boolean {
   if (bytes[0] === 0x01 && bytes[1] === 0x00 && bytes[2] === 0 && bytes[3] === 0 && bytes[4] === 0 && bytes[5] === 0 && bytes[6] === 0 && bytes[7] === 0) {
     return true;
   }
+  // 2001:0000::/32 (RFC 4380 Teredo)
+  if (bytes[0] === 0x20 && bytes[1] === 0x01 && bytes[2] === 0x00 && bytes[3] === 0x00) return true;
+  // 2001:0002::/48 (RFC 5180 benchmarking)
+  if (
+    bytes[0] === 0x20 &&
+    bytes[1] === 0x01 &&
+    bytes[2] === 0x00 &&
+    bytes[3] === 0x02 &&
+    bytes[4] === 0x00 &&
+    bytes[5] === 0x00
+  ) {
+    return true;
+  }
+  // 2001:10::/28 and 2001:20::/28 (ORCHID / ORCHIDv2)
+  if (
+    bytes[0] === 0x20 &&
+    bytes[1] === 0x01 &&
+    bytes[2] === 0x00 &&
+    ((bytes[3]! & 0xf0) === 0x10 || (bytes[3]! & 0xf0) === 0x20)
+  ) {
+    return true;
+  }
+  // 2001:db8::/32 (RFC 3849 documentation)
+  if (bytes[0] === 0x20 && bytes[1] === 0x01 && bytes[2] === 0x0d && bytes[3] === 0xb8) return true;
+  // 2002::/16 (RFC 3056 6to4)
+  if (bytes[0] === 0x20 && bytes[1] === 0x02) return true;
   // fc00::/7 (unique local)
   if ((bytes[0]! & 0xfe) === 0xfc) return true;
   // fe80::/10 (link-local)
   if (bytes[0] === 0xfe && (bytes[1]! & 0xc0) === 0x80) return true;
+  // fec0::/10 (deprecated site-local)
+  if (bytes[0] === 0xfe && (bytes[1]! & 0xc0) === 0xc0) return true;
   // ff00::/8 (multicast)
   if (bytes[0] === 0xff) return true;
   return false;
@@ -248,20 +276,35 @@ export function validateUpstreamJmapUrl(
 
 export type DnsLookupFn = (host: string) => Promise<Array<{ address: string; family: number }>>;
 
+export type ResolvedJmapAddress = { address: string; family: number };
+
+export type ResolvedUrlValidationResult =
+  | { ok: true; url: URL; pinnedAddresses: ResolvedJmapAddress[] }
+  | { ok: false; error: string };
+
 export async function resolveAndValidateUpstreamJmapUrl(
   rawUrl: string,
   options: UrlValidationOptions & { lookup?: DnsLookupFn } = {}
-): Promise<UrlValidationResult> {
+): Promise<ResolvedUrlValidationResult> {
   const lexical = validateUpstreamJmapUrl(rawUrl, options);
   if (!lexical.ok) {
     return lexical;
   }
   const host = normalizeHostname(lexical.url.hostname);
-  if (isLoopbackHostname(host) && options.allowLoopbackHttp) {
-    return lexical;
+  const ipLiteralFamily = net.isIP(host);
+  if (ipLiteralFamily !== 0) {
+    return {
+      ok: true,
+      url: lexical.url,
+      pinnedAddresses: [{ address: host, family: ipLiteralFamily }],
+    };
   }
-  if (net.isIP(host) !== 0) {
-    return lexical;
+  if (isLoopbackHostname(host) && options.allowLoopbackHttp) {
+    return {
+      ok: true,
+      url: lexical.url,
+      pinnedAddresses: [{ address: '127.0.0.1', family: 4 }],
+    };
   }
   const lookupFn: DnsLookupFn =
     options.lookup ?? ((h: string) => dns.lookup(h, { all: true, verbatim: true }));
@@ -280,6 +323,7 @@ export async function resolveAndValidateUpstreamJmapUrl(
       error: 'Upstream JMAP hostname resolved to zero addresses.',
     };
   }
+  const pinnedAddresses: ResolvedJmapAddress[] = [];
   for (const rec of records) {
     const addr = stripIpv6Brackets(rec.address.trim().toLowerCase());
     const ipType = net.isIP(addr);
@@ -301,8 +345,9 @@ export async function resolveAndValidateUpstreamJmapUrl(
         error: 'Upstream JMAP hostname resolved to an unrecognized address.',
       };
     }
+    pinnedAddresses.push({ address: addr, family: ipType });
   }
-  return lexical;
+  return { ok: true, url: lexical.url, pinnedAddresses };
 }
 
 function effectivePort(url: URL): string {

@@ -28,10 +28,12 @@ import argparse
 import base64
 import email.message
 import email.utils
+import ipaddress
 import json
 import mimetypes
 import os
 import re
+import socket
 import ssl
 import sys
 import time
@@ -57,6 +59,76 @@ from mail_progress import CliProgressTracker, ThroughputHistoryStore, format_dur
 # Default Fastmail session URL
 FASTMAIL_SESSION_URL = "https://api.fastmail.com/jmap/session"
 MAX_JMAP_RESPONSE_BYTES = 64 * 1024 * 1024  # 64 MiB cap on HTTP responses
+
+
+def _is_blocked_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(addr, ipaddress.IPv4Address):
+        return (
+            addr.is_private
+            or addr.is_loopback
+            or addr.is_link_local
+            or addr.is_multicast
+            or addr.is_reserved
+            or addr.is_unspecified
+            or (addr in ipaddress.ip_network("100.64.0.0/10"))
+            or (addr in ipaddress.ip_network("198.18.0.0/15"))
+        )
+    if addr.ipv4_mapped is not None:
+        return _is_blocked_ip(addr.ipv4_mapped)
+    if addr.sixtofour is not None or addr.teredo is not None:
+        return True
+    if addr in ipaddress.ip_network("64:ff9b::/96"):
+        embedded = ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF)
+        return _is_blocked_ip(embedded)
+    if (
+        addr in ipaddress.ip_network("64:ff9b:1::/48")
+        or addr in ipaddress.ip_network("2001:2::/48")
+        or addr in ipaddress.ip_network("2001:10::/28")
+        or addr in ipaddress.ip_network("2001:20::/28")
+        or addr in ipaddress.ip_network("2001:db8::/32")
+        or addr in ipaddress.ip_network("2002::/16")
+        or addr in ipaddress.ip_network("fec0::/10")
+    ):
+        return True
+    return (
+        addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr.is_unspecified
+        or addr.is_site_local
+    )
+
+
+def _validate_public_jmap_host(hostname: str) -> None:
+    clean = hostname.strip().strip("[]")
+    if not clean:
+        raise JmapError("JMAP URL is missing a valid hostname.")
+    try:
+        ip_obj = ipaddress.ip_address(clean)
+    except ValueError:
+        ip_obj = None
+    if ip_obj is not None:
+        if _is_blocked_ip(ip_obj):
+            raise JmapError(f"Refusing to send JMAP Bearer token to non-public IP address '{clean}'.")
+        return
+    try:
+        infos = socket.getaddrinfo(clean, None, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise JmapError(f"Unable to resolve JMAP host '{clean}': {exc}") from exc
+    if not infos:
+        raise JmapError(f"JMAP host '{clean}' resolved to zero addresses.")
+    for info in infos:
+        raw_addr = info[4][0].split("%", 1)[0]
+        try:
+            resolved_ip = ipaddress.ip_address(raw_addr)
+        except ValueError as exc:
+            raise JmapError(f"JMAP host '{clean}' resolved to an invalid IP '{raw_addr}'.") from exc
+        if _is_blocked_ip(resolved_ip):
+            raise JmapError(
+                f"Refusing to send JMAP Bearer token to host '{clean}' resolving to non-public IP '{raw_addr}'."
+            )
 
 
 def _is_loopback_host(host: Optional[str]) -> bool:
@@ -279,6 +351,9 @@ class JmapSession:
                     f"Refusing to send JMAP Bearer token over plaintext http:// to non-loopback host "
                     f"'{parsed.hostname}'; use https://."
                 )
+
+            if not (scheme == "http" and _is_loopback_host(parsed.hostname)):
+                _validate_public_jmap_host(parsed.hostname)
 
             headers = {
                 "Authorization": f"Bearer {bearer_token}",

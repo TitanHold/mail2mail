@@ -517,8 +517,12 @@ def _validate_job_options(
                 errors.append(f"{job_id}: '{num_key}' must be a non-negative number.")
 
     for str_key in ("since", "until", "max_dir_size", "split_size", "max_pst_size", "pst_root", "base_name", "split_by"):
-        if str_key in opts and (not isinstance(opts[str_key], str) or not opts[str_key].strip()):
-            errors.append(f"{job_id}: '{str_key}' must be a non-empty string.")
+        if str_key in opts:
+            val = opts[str_key]
+            if not isinstance(val, str) or not val.strip():
+                errors.append(f"{job_id}: '{str_key}' must be a non-empty string.")
+            elif val.strip().startswith("-") or any(ord(ch) < 32 for ch in val):
+                errors.append(f"{job_id}: '{str_key}' cannot start with '-' or contain control characters.")
 
     if "split_by" in opts and isinstance(opts["split_by"], str) and opts["split_by"].lower() != "year":
         errors.append(f"{job_id}: 'split_by' must be 'year'.")
@@ -538,11 +542,16 @@ def _validate_job_options(
         if list_key in opts:
             val = opts[list_key]
             if isinstance(val, str):
-                opts[list_key] = [val]
+                items = [val.strip()]
             elif isinstance(val, list) and all(isinstance(x, str) and x.strip() for x in val):
-                opts[list_key] = [x.strip() for x in val]
+                items = [x.strip() for x in val]
             else:
                 errors.append(f"{job_id}: '{list_key}' must be a list of non-empty strings.")
+                continue
+            if any(not item or item.startswith("-") or any(ord(ch) < 32 for ch in item) for item in items):
+                errors.append(f"{job_id}: '{list_key}' entries cannot start with '-' or contain control characters.")
+            else:
+                opts[list_key] = items
 
     for path_key in ("audit_log", "error_log", "log_file", "state_file", "resume"):
         if path_key in opts:
@@ -752,7 +761,19 @@ def _signal_job(proc: subprocess.Popen, force: bool) -> None:
     try:
         if os.name == "nt":
             if force:
-                proc.kill()
+                try:
+                    subprocess.run(
+                        ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=10,
+                        check=False,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                except Exception:
+                    proc.kill()
+                if proc.poll() is None:
+                    proc.kill()
             else:
                 # Reaches the job's ShutdownController as SIGBREAK.
                 proc.send_signal(signal.CTRL_BREAK_EVENT)
