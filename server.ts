@@ -205,9 +205,22 @@ export async function resolveSafeWorkspaceFile(
     };
   }
 
+  const rootPrefix = realRoot.endsWith(path.sep) ? realRoot : realRoot + path.sep;
+  const candidateFromRealRoot = path.resolve(realRoot, lexicalRel);
+  if (
+    !candidateFromRealRoot.startsWith(rootPrefix) ||
+    !isWithinDirectory(realRoot, candidateFromRealRoot)
+  ) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'Access outside workspace directory is not permitted.',
+    };
+  }
+
   let realCandidate: string;
   try {
-    realCandidate = await fs.realpath(candidate);
+    realCandidate = await fs.realpath(candidateFromRealRoot);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException | undefined)?.code;
     if (code === 'ENOENT' || code === 'ENOTDIR') {
@@ -224,7 +237,7 @@ export async function resolveSafeWorkspaceFile(
     };
   }
 
-  if (!isWithinDirectory(realRoot, realCandidate)) {
+  if (!realCandidate.startsWith(rootPrefix) || !isWithinDirectory(realRoot, realCandidate)) {
     return {
       ok: false,
       status: 403,
@@ -494,14 +507,34 @@ async function resolveSafeTelemetryWriteTarget(
     };
   }
 
+  const rootPrefix = realRoot.endsWith(path.sep) ? realRoot : realRoot + path.sep;
+  const safeCandidate = path.resolve(realRoot, lexicalRel);
+  if (!safeCandidate.startsWith(rootPrefix) || !isWithinDirectory(realRoot, safeCandidate)) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'Telemetry target outside workspace directory is not permitted.',
+    };
+  }
+
   // Verify the nearest existing ancestor directory resolves inside realRoot (prevents symlink escape)
-  let probeDir = path.dirname(candidate);
+  let probeDir = path.dirname(safeCandidate);
   while (true) {
+    if (probeDir !== realRoot && !probeDir.startsWith(rootPrefix)) {
+      return {
+        ok: false,
+        status: 403,
+        error: 'Telemetry target outside workspace directory is not permitted.',
+      };
+    }
     try {
       const realProbe = await fs.realpath(probeDir);
       const isSameRoot =
         normalizePlatformPath(realProbe) === normalizePlatformPath(realRoot);
-      if (!isSameRoot && !isWithinDirectory(realRoot, realProbe)) {
+      if (
+        !isSameRoot &&
+        (!realProbe.startsWith(rootPrefix) || !isWithinDirectory(realRoot, realProbe))
+      ) {
         return {
           ok: false,
           status: 403,
@@ -519,7 +552,10 @@ async function resolveSafeTelemetryWriteTarget(
         };
       }
       const parent = path.dirname(probeDir);
-      if (parent === probeDir || !isWithinDirectory(normalizedRoot, probeDir)) {
+      if (
+        parent === probeDir ||
+        (probeDir !== realRoot && !isWithinDirectory(realRoot, probeDir))
+      ) {
         return {
           ok: false,
           status: 403,
@@ -532,7 +568,7 @@ async function resolveSafeTelemetryWriteTarget(
 
   // If the file already exists, refuse symlinks and confirm realpath confinement
   try {
-    const lstat = await fs.lstat(candidate);
+    const lstat = await fs.lstat(safeCandidate);
     if (lstat.isSymbolicLink() || !lstat.isFile()) {
       return {
         ok: false,
@@ -540,8 +576,8 @@ async function resolveSafeTelemetryWriteTarget(
         error: 'Telemetry target cannot be a symbolic link or directory.',
       };
     }
-    const realFile = await fs.realpath(candidate);
-    if (!isWithinDirectory(realRoot, realFile)) {
+    const realFile = await fs.realpath(safeCandidate);
+    if (!realFile.startsWith(rootPrefix) || !isWithinDirectory(realRoot, realFile)) {
       return {
         ok: false,
         status: 403,
@@ -561,7 +597,7 @@ async function resolveSafeTelemetryWriteTarget(
 
   return {
     ok: true,
-    realPath: candidate,
+    realPath: safeCandidate,
     relPath: lexicalRel.split(path.sep).join('/'),
   };
 }
@@ -678,13 +714,21 @@ export function createApp(options: CreateAppOptions = {}): Express {
     res.json({ status: 'ok', service: 'mail2mail-jmap-visualizer' });
   });
 
+  const apiRateLimiter = rateLimit({
+    windowMs: 60_000,
+    limit: 300,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    message: { error: 'Too many requests; please slow down.' },
+  });
+
   // --- Local Read-Only Telemetry & Batch Queue Discovery ---
-  app.get('/api/jmap-logs', logsAuth, async (_req: Request, res: Response) => {
+  app.get('/api/jmap-logs', apiRateLimiter, logsAuth, async (_req: Request, res: Response) => {
     const files = await discoverJmapLogFiles(workspaceRoot, maxLogBytes);
     res.json({ files });
   });
 
-  app.get('/api/jmap-logs/content', logsAuth, async (req: Request, res: Response) => {
+  app.get('/api/jmap-logs/content', apiRateLimiter, logsAuth, async (req: Request, res: Response) => {
     const requested = typeof req.query.file === 'string' ? req.query.file.trim() : '';
     if (!requested || requested.includes('\0')) {
       res.status(400).json({ error: 'Missing or invalid file query parameter.' });
@@ -872,12 +916,12 @@ export function createApp(options: CreateAppOptions = {}): Express {
   });
 
   // --- Local Read-Only Batch Queue Endpoints ---
-  app.get('/api/batch-queues', logsAuth, async (_req: Request, res: Response) => {
+  app.get('/api/batch-queues', apiRateLimiter, logsAuth, async (_req: Request, res: Response) => {
     const files = await discoverBatchQueueFiles(workspaceRoot, maxLogBytes);
     res.json({ files });
   });
 
-  app.get('/api/batch-queues/content', logsAuth, async (req: Request, res: Response) => {
+  app.get('/api/batch-queues/content', apiRateLimiter, logsAuth, async (req: Request, res: Response) => {
     const requested = typeof req.query.file === 'string' ? req.query.file.trim() : '';
     if (!requested || requested.includes('\0')) {
       res.status(400).json({ error: 'Missing or invalid file query parameter.' });
@@ -1026,7 +1070,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
   };
 
   // --- Protected Server-Side JMAP API Proxy Endpoints ---
-  app.get('/api/jmap/session', auth.requireBearerAuth, async (_req: Request, res: Response) => {
+  app.get('/api/jmap/session', apiRateLimiter, auth.requireBearerAuth, async (_req: Request, res: Response) => {
     if (!jmapToken) {
       res.status(503).json({
         error: 'Server JMAP Bearer token is not configured (set MAIL2MAIL_JMAP_TOKEN).',
@@ -1093,7 +1137,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
     }
   });
 
-  app.post('/api/jmap/request', auth.requireBearerAuth, async (req: Request, res: Response) => {
+  app.post('/api/jmap/request', apiRateLimiter, auth.requireBearerAuth, async (req: Request, res: Response) => {
     if (!jmapToken) {
       res.status(503).json({
         error: 'Server JMAP Bearer token is not configured (set MAIL2MAIL_JMAP_TOKEN).',
@@ -1196,8 +1240,15 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.join(DEFAULT_WORKSPACE_ROOT, 'dist');
+    const staticRateLimiter = rateLimit({
+      windowMs: 60_000,
+      limit: 300,
+      standardHeaders: 'draft-7',
+      legacyHeaders: false,
+      message: { error: 'Too many requests; please slow down.' },
+    });
     app.use(express.static(distDir));
-    app.get('/{*splat}', (_req: Request, res: Response) => {
+    app.get('/{*splat}', staticRateLimiter, (_req: Request, res: Response) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
