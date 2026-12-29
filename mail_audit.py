@@ -158,7 +158,12 @@ def compare_message_content(source: bytes, output: bytes) -> Optional[str]:
 
 def _open_private_text(path: str, mode: str, *, encoding: str = "utf-8", newline: Optional[str] = None):
     """Open an audit/error/log file with owner-only 0o600 permissions on POSIX."""
-    flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if "a" in mode else os.O_TRUNC)
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | (os.O_APPEND if "a" in mode else os.O_TRUNC)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
     fd = os.open(path, flags, 0o600)
     if os.name == "posix":
         try:

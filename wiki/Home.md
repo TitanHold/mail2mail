@@ -8,9 +8,15 @@ Welcome to the **Mailbox Migration & Protocol Architecture Wiki** for [`mail2mai
 - **Repository:** <https://github.com/TitanHold/mail2mail>
 - **Ecosystem Hub:** <https://guap.ca/mail2mail/> (part of the GUAP ecosystem)
 - **Version & Runtime:** `mail2mail v2.3.0 | Python 3.10+ | MIT`
-- **CI, Security & Releases:** Cross-platform `.github/workflows/ci.yml`, automated CodeQL static analysis (`.github/workflows/codeql.yml` covering Python and GitHub Actions), and GUAP Policy G10 (`YYYY.MM.DD-<hash4>`) releases (`.github/workflows/release.yml`).
+- **CI, Security & Releases:** Cross-platform `.github/workflows/ci.yml`, automated CodeQL static analysis (`.github/workflows/codeql.yml` covering Python, JavaScript/TypeScript, and GitHub Actions), and GUAP Policy G10 (`YYYY.MM.DD-<hash4>`) releases (`.github/workflows/release.yml`).
 
 > **Platform Support:** Windows (`x86_64`) and Linux (`x86_64`). macOS is currently not supported for the time being.
+
+<!-- GUAP-ALPHA-START -->
+## v1 Alpha Pre-Release
+
+- **Initial v1 Alpha Release (`2026.12.20-46e6`)**: [Mail2Mail v1 Alpha (2026.12.20-46e6)](https://github.com/TitanHold/mail2mail/releases/tag/2026.12.20-46e6) *(Windows `x86_64` and Linux `x86_64`; macOS not currently supported)*.
+<!-- GUAP-ALPHA-END -->
 
 ---
 

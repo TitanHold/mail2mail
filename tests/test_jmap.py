@@ -597,6 +597,14 @@ class TestJmapRFCCompliance(unittest.TestCase):
             unauth_srv.shutdown()
             unauth_srv.server_close()
 
+    def test_download_blob_validates_public_host_for_non_loopback_https(self):
+        client = mail2jmap.JmapClient("https://127.0.0.1/jmap/session", token="tok-123")
+        client.session.primary_account_id = "acc1"
+        client.session.download_url = "https://127.0.0.1/download/{accountId}/{blobId}/{name}"
+        with self.assertRaises(mail2jmap.JmapError) as ctx:
+            client.download_blob("b1", "file.bin")
+        self.assertIn("non-public", str(ctx.exception).lower())
+
 
 if __name__ == "__main__":
     unittest.main()
