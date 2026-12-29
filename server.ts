@@ -629,6 +629,54 @@ export interface CreateAppOptions {
    * Host header is not a loopback hostname (unless requireAuthForLogs === false is explicitly set).
    */
   requireAuthForLogs?: boolean;
+  /**
+   * Optional built static directory (e.g. `dist/`) to serve with strict CSP and nosniff headers.
+   */
+  distDir?: string;
+}
+
+export const STATIC_DIST_CSP = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob:",
+  "font-src 'self' data:",
+  "connect-src 'self'",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "frame-ancestors 'none'",
+  "form-action 'self'",
+].join('; ');
+
+export function mountStaticDist(app: Express, distDir: string): void {
+  const staticRateLimiter = rateLimit({
+    windowMs: 60_000,
+    limit: 300,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    message: { error: 'Too many requests; please slow down.' },
+  });
+  const setStaticSecurityHeaders = (res: Response): void => {
+    res.setHeader('Content-Security-Policy', STATIC_DIST_CSP);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+  };
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    if (req.method === 'GET' || req.method === 'HEAD') {
+      setStaticSecurityHeaders(res);
+    }
+    next();
+  });
+  app.use(
+    express.static(distDir, {
+      setHeaders: (res) => {
+        setStaticSecurityHeaders(res);
+      },
+    })
+  );
+  app.get('/{*splat}', staticRateLimiter, (_req: Request, res: Response) => {
+    setStaticSecurityHeaders(res);
+    res.sendFile(path.join(distDir, 'index.html'));
+  });
 }
 
 export function createApp(options: CreateAppOptions = {}): Express {
@@ -1224,12 +1272,21 @@ export function createApp(options: CreateAppOptions = {}): Express {
     }
   });
 
+  if (options.distDir) {
+    mountStaticDist(app, path.resolve(options.distDir));
+  }
+
   return app;
 }
 
 async function startServer() {
-  const app = createApp({ workspaceRoot: DEFAULT_WORKSPACE_ROOT, host: HOST });
   const isProd = process.env.NODE_ENV === 'production';
+  const distDir = path.join(DEFAULT_WORKSPACE_ROOT, 'dist');
+  const app = createApp({
+    workspaceRoot: DEFAULT_WORKSPACE_ROOT,
+    host: HOST,
+    ...(isProd ? { distDir } : {}),
+  });
 
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
@@ -1238,19 +1295,6 @@ async function startServer() {
       appType: 'spa',
     });
     app.use(vite.middlewares);
-  } else {
-    const distDir = path.join(DEFAULT_WORKSPACE_ROOT, 'dist');
-    const staticRateLimiter = rateLimit({
-      windowMs: 60_000,
-      limit: 300,
-      standardHeaders: 'draft-7',
-      legacyHeaders: false,
-      message: { error: 'Too many requests; please slow down.' },
-    });
-    app.use(express.static(distDir));
-    app.get('/{*splat}', staticRateLimiter, (_req: Request, res: Response) => {
-      res.sendFile(path.join(distDir, 'index.html'));
-    });
   }
 
   app.listen(PORT, HOST, () => {
