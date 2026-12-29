@@ -94,6 +94,14 @@ class TestCliUsability(unittest.TestCase):
         self.assertIn("native_picker_backend", report)
         self.assertIn("throughput_history_exists", report)
         self.assertGreaterEqual(len(report["checks"]), 4)
+        py_check = next(c for c in report["checks"] if c["id"] == "python_runtime")
+        self.assertIn(">= 3.10", py_check["label"])
+
+        with mock.patch.object(mail_inspect.sys, "version_info", (3, 9, 18, "final", 0)):
+            old_py = mail_inspect.run_doctor()
+            self.assertFalse(old_py["python_ok"])
+            old_check = next(c for c in old_py["checks"] if c["id"] == "python_runtime")
+            self.assertEqual(old_check["status"], "warn")
 
         text_buf = io.StringIO()
         with redirect_stdout(text_buf):
