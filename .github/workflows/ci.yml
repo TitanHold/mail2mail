@@ -91,3 +91,6 @@ jobs:
 
       - name: Run server and UI logic tests (includes the Host-header and auth checks)
         run: bun run test:ui-logic
+
+      - name: Build production UI bundle
+        run: bun run build

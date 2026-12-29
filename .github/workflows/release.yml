@@ -61,6 +61,7 @@ jobs:
           bun audit --audit-level=high
           bun run lint
           bun run test:ui-logic
+          bun run build
 
       - name: Build Source & Docs Bundle
         run: |

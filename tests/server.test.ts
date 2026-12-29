@@ -919,3 +919,46 @@ test('SSRF validator blocks 6to4, Teredo, benchmarking, ORCHID, docs, and site-l
     await fs.rm(tempRoot, { recursive: true, force: true });
   }
 });
+
+test('static dist/ and SPA fallback responses include strict Content-Security-Policy and X-Content-Type-Options: nosniff', async () => {
+  const { STATIC_DIST_CSP } = await import('../server');
+  const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'mail2mail-static-csp-'));
+  const distDir = path.join(tempRoot, 'dist');
+  const assetsDir = path.join(distDir, 'assets');
+  await fs.mkdir(assetsDir, { recursive: true });
+  await fs.writeFile(
+    path.join(distDir, 'index.html'),
+    '<!doctype html><html><body><div id="root"></div><script type="module" src="/assets/app.js"></script></body></html>',
+    'utf-8'
+  );
+  await fs.writeFile(path.join(assetsDir, 'app.js'), 'console.log("ok");\n', 'utf-8');
+
+  const app = createApp({ workspaceRoot: tempRoot, distDir });
+  const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const addr = server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    for (const reqPath of ['/', '/assets/app.js', '/dashboard/errors']) {
+      const res = await fetch(`${baseUrl}${reqPath}`);
+      assert.equal(res.status, 200, `GET ${reqPath} should return 200`);
+      assert.equal(res.headers.get('content-security-policy'), STATIC_DIST_CSP);
+      assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+
+      const headRes = await fetch(`${baseUrl}${reqPath}`, { method: 'HEAD' });
+      assert.equal(headRes.status, 200, `HEAD ${reqPath} should return 200`);
+      assert.equal(headRes.headers.get('content-security-policy'), STATIC_DIST_CSP);
+      assert.equal(headRes.headers.get('x-content-type-options'), 'nosniff');
+    }
+
+    const healthRes = await fetch(`${baseUrl}/health`);
+    assert.equal(healthRes.status, 200);
+  } finally {
+    await new Promise<void>((resolve, reject) => {
+      server.close((err) => (err ? reject(err) : resolve()));
+    });
+    await fs.rm(tempRoot, { recursive: true, force: true });
+  }
+});
