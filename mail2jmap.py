@@ -673,6 +673,8 @@ class JmapClient:
         _validate_session_api_url(self.session.session_url, url)
         bearer_token = self.session._validated_bearer_token()
         parsed = urllib.parse.urlparse(url)
+        if not (parsed.scheme.lower() == "http" and _is_loopback_host(parsed.hostname)):
+            _validate_public_jmap_host(parsed.hostname)
         headers = {
             "Authorization": f"Bearer {bearer_token}",
             "User-Agent": "mail2mail/2.3.0 (RFC8620-JMAP-Client)",

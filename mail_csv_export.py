@@ -2,7 +2,7 @@
 """
 mail_csv_export.py — Zero-dependency CSV exporter for JMAP telemetry logs and batch queues.
 
-Provides pure Python 3.9+ standard-library routines used by both `mail2jmap export`
+Provides pure Python 3.10+ standard-library routines used by both `mail2jmap export`
 and `mail2batch export` (as well as live `--export-csv` / `--export-log-csv` flags)
 to dump raw structured JMAP JSONL telemetry logs and batch conversion queues into
 clean, RFC 4180 CSV files with spreadsheet formula-injection neutralization and

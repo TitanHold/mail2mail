@@ -585,6 +585,7 @@ def run_export_csv(
     """Export a JMAP telemetry JSONL log or batch queue JSON file to spreadsheet-safe CSV."""
     norm_in = _safe_cli_path(input_path, "input_path")
     norm_out = _safe_cli_path(output_path, "output_path")
+    _reject_symlink_target(norm_out, "output_path")
     if not os.path.isfile(norm_in):
         raise FileNotFoundError(f"Input file not found: {input_path}")
 
@@ -626,6 +627,7 @@ def get_tools_manifest() -> List[Dict[str, Any]]:
             "inputSchema": {
                 "type": "object",
                 "properties": {},
+                "additionalProperties": False,
             },
         },
         {
@@ -638,6 +640,7 @@ def get_tools_manifest() -> List[Dict[str, Any]]:
                     "path": {"type": "string", "description": "Path to mailbox file or directory"}
                 },
                 "required": ["path"],
+                "additionalProperties": False,
             },
         },
         {
@@ -658,6 +661,7 @@ def get_tools_manifest() -> List[Dict[str, Any]]:
                     "confirm_destructive": {"type": "boolean", "description": "Must be true under --allow-mutating policy"},
                 },
                 "required": ["source", "destination"],
+                "additionalProperties": False,
             },
         },
         {
@@ -676,6 +680,7 @@ def get_tools_manifest() -> List[Dict[str, Any]]:
                     "confirm_destructive": {"type": "boolean", "description": "Must be true when output_csv is set under --allow-mutating"},
                 },
                 "required": ["path"],
+                "additionalProperties": False,
             },
         },
         {
@@ -694,6 +699,7 @@ def get_tools_manifest() -> List[Dict[str, Any]]:
                     "confirm_destructive": {"type": "boolean", "description": "Must be true under --allow-mutating policy"},
                 },
                 "required": ["source", "destination_dir"],
+                "additionalProperties": False,
             },
         },
         {
@@ -746,6 +752,7 @@ def get_tools_manifest() -> List[Dict[str, Any]]:
                     },
                 },
                 "required": ["path"],
+                "additionalProperties": False,
             },
         },
         {
@@ -806,6 +813,7 @@ def get_tools_manifest() -> List[Dict[str, Any]]:
                     },
                 },
                 "required": ["manifest_path"],
+                "additionalProperties": False,
             },
         },
         {
@@ -885,6 +893,7 @@ def get_tools_manifest() -> List[Dict[str, Any]]:
                     },
                 },
                 "required": ["kind", "input_path", "output_path"],
+                "additionalProperties": False,
             },
         },
     ]
@@ -1245,6 +1254,7 @@ def _capture_convert_prestate(args: Dict[str, Any], include_file_contents: bool 
         if (
             include_file_contents
             and audit_existed
+            and not _is_link_or_junction(norm_audit)
             and os.path.isfile(norm_audit)
             and os.path.getsize(norm_audit) <= _MAX_INLINE_BACKUP_BYTES
         ):
@@ -1273,6 +1283,7 @@ def _capture_audit_prestate(args: Dict[str, Any], include_file_contents: bool = 
     if (
         include_file_contents
         and csv_existed
+        and not _is_link_or_junction(csv_path)
         and os.path.isfile(csv_path)
         and os.path.getsize(csv_path) <= _MAX_INLINE_BACKUP_BYTES
     ):
@@ -1335,6 +1346,7 @@ def _capture_export_csv_prestate(args: Dict[str, Any], include_file_contents: bo
     if (
         include_file_contents
         and csv_existed
+        and not _is_link_or_junction(csv_path)
         and os.path.isfile(csv_path)
         and os.path.getsize(csv_path) <= _MAX_INLINE_BACKUP_BYTES
     ):
@@ -1372,19 +1384,22 @@ def _execute_rollback(snapshot: Dict[str, Any], dry_run: bool) -> Dict[str, Any]
             raise ValueError("missing 'previous_audit_text' for pre-existing audit_log")
 
         if not dry_run:
-            if os.path.isdir(norm_dest):
-                shutil.rmtree(norm_dest)
-            elif os.path.exists(norm_dest):
-                os.remove(norm_dest)
+            if os.path.exists(norm_dest) or _is_link_or_junction(norm_dest):
+                _safe_remove_no_symlink(norm_dest)
             parent_dir = os.path.dirname(norm_dest)
-            if not parent_existed and parent_dir and os.path.isdir(parent_dir) and not os.listdir(parent_dir):
+            if (
+                not parent_existed
+                and parent_dir
+                and not _is_link_or_junction(parent_dir)
+                and os.path.isdir(parent_dir)
+                and not os.listdir(parent_dir)
+            ):
                 os.rmdir(parent_dir)
             if norm_audit:
                 if audit_existed:
-                    with open(norm_audit, "w", encoding="utf-8") as f:
-                        f.write(previous_audit_text)
-                elif os.path.exists(norm_audit):
-                    os.remove(norm_audit)
+                    _atomic_write_text_no_symlink(norm_audit, previous_audit_text, prefix=".m2m_rb_audit_")
+                elif os.path.exists(norm_audit) or _is_link_or_junction(norm_audit):
+                    _safe_remove_no_symlink(norm_audit)
 
         return {
             "status": "dry_run" if dry_run else "rolled_back",
@@ -1410,7 +1425,13 @@ def _execute_rollback(snapshot: Dict[str, Any], dry_run: bool) -> Dict[str, Any]
                 if os.path.exists(norm_csv) or _is_link_or_junction(norm_csv):
                     _safe_remove_no_symlink(norm_csv)
                 parent_dir = os.path.dirname(norm_csv)
-                if not parent_existed and parent_dir and os.path.isdir(parent_dir) and not os.listdir(parent_dir):
+                if (
+                    not parent_existed
+                    and parent_dir
+                    and not _is_link_or_junction(parent_dir)
+                    and os.path.isdir(parent_dir)
+                    and not os.listdir(parent_dir)
+                ):
                     os.rmdir(parent_dir)
 
         return {
@@ -1438,7 +1459,7 @@ def _execute_rollback(snapshot: Dict[str, Any], dry_run: bool) -> Dict[str, Any]
             for entry in safe_entries:
                 target_entry = os.path.join(norm_dir, entry)
                 _safe_remove_no_symlink(target_entry)
-            if not dir_existed and os.path.isdir(norm_dir) and not os.listdir(norm_dir):
+            if not dir_existed and not _is_link_or_junction(norm_dir) and os.path.isdir(norm_dir) and not os.listdir(norm_dir):
                 os.rmdir(norm_dir)
 
         return {
@@ -1483,7 +1504,13 @@ def _execute_rollback(snapshot: Dict[str, Any], dry_run: bool) -> Dict[str, Any]
                 if os.path.exists(norm_csv) or _is_link_or_junction(norm_csv):
                     _safe_remove_no_symlink(norm_csv)
                 parent_dir = os.path.dirname(norm_csv)
-                if not parent_existed and parent_dir and os.path.isdir(parent_dir) and not os.listdir(parent_dir):
+                if (
+                    not parent_existed
+                    and parent_dir
+                    and not _is_link_or_junction(parent_dir)
+                    and os.path.isdir(parent_dir)
+                    and not os.listdir(parent_dir)
+                ):
                     os.rmdir(parent_dir)
 
         return {

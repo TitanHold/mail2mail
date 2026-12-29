@@ -37,6 +37,8 @@ The **Model Context Protocol (MCP)** enables AI agents (Claude Desktop, Cursor, 
 | **`mail2mail_convert`** | Captures `destination` pre-existence and optional `audit_log` up to `4 MiB` (`_MAX_INLINE_BACKUP_BYTES`); restorable when `destination` did not exist prior | Removes newly converted output file/dir, restores or removes `audit_log`, and prunes empty newly created parent dir |
 | **`mail2mail_split`** | Captures `preexisting_entries` and `created_entries` inside `destination_dir` | Removes newly created split files/subdirs (`created_entries`) and removes empty newly created `destination_dir` |
 | **`mail2mail_audit`** (`output_csv`) | Captures `csv_existed` and prior CSV text up to `4 MiB` | Restores prior CSV contents or removes created CSV and empty newly created parent dir |
+| **`mail2mail_batch`** | Captures newly created batch outputs and queue/checkpoint files (metadata-only on `dry_run` previews) | Removes newly created outputs/entries and restores eligible prior state |
+| **`mail2mail_export_csv`** | Captures `csv_existed` and prior CSV text up to `4 MiB` on live runs (metadata-only on `dry_run` previews) | Restores prior CSV contents or removes created CSV and empty newly created parent dir |
 
 ---
 

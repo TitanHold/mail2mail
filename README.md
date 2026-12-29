@@ -69,7 +69,7 @@ All commands share [`mail_formats.py`](mail_formats.py) and automatically detect
 ```bash
 git clone https://github.com/TitanHold/mail2mail.git
 cd mail2mail
-# Install as editable CLI package from pyproject.toml (zero required third-party deps on Linux/macOS):
+# Install as editable CLI package from pyproject.toml (zero required third-party deps on Linux):
 pip install -e .
 # Or with uv:
 # uv pip install -e .

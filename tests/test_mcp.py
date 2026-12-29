@@ -38,6 +38,7 @@ class TestMail2Mcp(unittest.TestCase):
         for t in tools:
             self.assertIn("inputSchema", t)
             self.assertEqual(t["inputSchema"]["type"], "object")
+            self.assertIs(t["inputSchema"].get("additionalProperties"), False, f"{t['name']} missing additionalProperties: false")
             self.assertIn("annotations", t)
             self.assertIsInstance(t["annotations"]["readOnlyHint"], bool)
             self.assertFalse(t["annotations"]["destructiveHint"])
@@ -1966,6 +1967,45 @@ class TestMail2Mcp(unittest.TestCase):
             self.assertEqual(resps_b[0]["result"]["structuredContent"]["status"], "rolled_back")
             self.assertFalse(os.path.exists(out_dir))
             self.assertEqual(resps_b[1]["error"]["code"], -32003)
+
+    def test_all_tools_reject_additional_properties_and_convert_rollback_symlink_guard(self):
+        # Every tool rejects unknown properties with -32602 (after policy checks)
+        cases = [
+            ("mail2mail_info", {"unexpected": True}, {}),
+            ("mail2mail_sniff", {"path": self.sample_mbox, "unexpected": True}, {}),
+            ("mail2mail_validate", {"path": self.sample_mbox, "unexpected": True}, {}),
+            ("mail2mail_convert", {"source": "a.mbox", "destination": "b.eml", "dry_run": True, "unexpected": True}, {"dry_run_only": True}),
+            ("mail2mail_audit", {"path": self.sample_mbox, "unexpected": True}, {}),
+            ("mail2mail_split", {"source": "a.mbox", "destination_dir": "out", "dry_run": True, "unexpected": True}, {"dry_run_only": True}),
+            ("mail2mail_batch", {"manifest_path": "batch.json", "dry_run": True, "unexpected": True}, {"dry_run_only": True}),
+            ("mail2mail_export_csv", {"kind": "jmap_log", "input_path": "a.jsonl", "output_path": "b.csv", "dry_run": True, "unexpected": True}, {"dry_run_only": True}),
+        ]
+        for tool_name, arguments, kwargs in cases:
+            resp = mail2mcp.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1300,
+                    "method": "tools/call",
+                    "params": {"name": tool_name, "arguments": arguments},
+                },
+                **kwargs,
+            )
+            self.assertEqual(resp["error"]["code"], -32602, f"{tool_name} failed to reject unexpected property: {resp}")
+            self.assertIn("unexpected", resp["error"]["message"])
+
+        # mail2mail_convert rollback uses symlink-safe removal and refuses symlink targets
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dest = os.path.join(tmpdir, "out.eml")
+            snap = {
+                "snapshot_id": "rb-sym-conv",
+                "action": "mail2mail_convert",
+                "target": dest,
+                "before_state": {"destination": dest, "dest_existed": False, "parent_existed": True},
+                "restorable": True,
+            }
+            with patch("mail2mcp._is_link_or_junction", return_value=True):
+                with self.assertRaises(ValueError):
+                    mail2mcp._execute_rollback(snap, dry_run=False)
 
 
 if __name__ == "__main__":
