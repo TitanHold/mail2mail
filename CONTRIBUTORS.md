@@ -31,7 +31,7 @@ Every contributor, source repository, community fork author, and AI model that c
   - Designed and implemented the **Zero-Data-Loss Fallback Preservation** engine, ensuring corrupted or unrenderable MIME payloads are preserved intact as raw `.eml` attachments rather than dropped.
   - Developed the Google Takeout `X-Gmail-Labels` folder hierarchy and status parser, in-flight deduplication (`--dedup`), and crash-resilient interrupted migration resuming (`--resume`).
   - Implemented RFC 2047 encoded-word attachment parameter decoding, filesystem `mtime` date fallback, Outlook attachment limit detection and registry unblocking, and 32-bit Outlook COM memory protection (`CoFreeUnusedLibraries`, message pumping).
-  - Expanded and maintained the CI/CD test matrix across all 15 environments on Windows, macOS, and Linux (Python 3.9–3.13).
+  - Expanded and maintained the CI/CD test matrix across Windows and Linux (Python 3.10–3.13) plus TypeScript server and UI logic checks.
 
 ---
 

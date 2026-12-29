@@ -25,9 +25,12 @@ Before submitting a pull request, run the full automated test suite from the rep
 
 ```bash
 python -m unittest discover -s tests -v
+bun run lint
+bun run test:ui-logic
+bun run build
 ```
 
-All tests in `tests/` run on Windows, macOS, and Linux (using automatic COM/MAPI stubs when `pywin32` is not installed).
+All tests in `tests/` run on Windows and Linux (using automatic COM/MAPI stubs when `pywin32` is not installed).
 
 ---
 

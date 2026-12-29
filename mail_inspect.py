@@ -268,12 +268,12 @@ def run_doctor() -> Dict[str, Any]:
     history_store = ThroughputHistoryStore.default()
     history_path = history_store.path
     history_exists = bool(history_path and os.path.exists(history_path))
-    py_ok = sys.version_info >= (3, 9)
+    py_ok = sys.version_info >= (3, 10)
 
     checks: List[Dict[str, str]] = [
         {
             "id": "python_runtime",
-            "label": "Python Runtime (>= 3.9)",
+            "label": "Python Runtime (>= 3.10)",
             "status": "pass" if py_ok else "warn",
             "detail": f"Python {sys_info['python_version']} on {sys_info['os_name']} ({sys_info['platform']})",
         },
