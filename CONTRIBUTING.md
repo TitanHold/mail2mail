@@ -43,3 +43,18 @@ All tests in `tests/` run on Windows and Linux (using automatic COM/MAPI stubs w
    - Keep mailbox readers streaming ($O(1)$ memory per message) so multi-gigabyte `.mbox`, `.mbox.gz`, and `.pst` archives can be processed without loading the entire archive into RAM.
 3. **Tests & Documentation**:
    - Add unit tests in `tests/` for any new format or bug fix, and update `README.md` / `docs/rfc_compliance/` as appropriate.
+
+---
+
+## Python & TypeScript Verification Standards
+
+`mail2mail` aligns with the organization multi-language quality standard in [`TitanHold/.github/docs/LANGUAGE_STANDARDS.md`](https://github.com/TitanHold/.github/blob/main/docs/LANGUAGE_STANDARDS.md) and the companion wiki page [`wiki/Cross-Engine-Compatibility-and-Checkpoints.md`](wiki/Cross-Engine-Compatibility-and-Checkpoints.md):
+
+- **Python Conversion Engine (`pyproject.toml`, Python 3.10–3.13):**
+  - *Enforced CI Baseline:* Runs across an `ubuntu-latest` + `windows-latest` × Python `3.10`–`3.13` matrix verifying `python -m py_compile` across all modules, editable `--no-deps` installation, `python -m pytest -v` (using automatic COM/MAPI stubs when `pywin32` is unavailable), and `mail2mail --help` CLI entry-point smoke checks.
+  - *Wave 1–3 Hardening:* Standardize `[tool.ruff]` (`ruff check` + `ruff format --check`) and `[tool.mypy]` (`strict = true`), add deterministic `uv.lock` + `pip-audit` dependency auditing, and expand `hypothesis` property-based tests for MIME, MBOX, Modified UTF-7, and checkpoint parsers.
+- **TypeScript Web UI & Server (React 19, Vite 8, Express 5):**
+  - *Enforced CI Baseline:* `tsconfig.json` enforces `strict: true`, `noUnusedLocals: true`, `noUnusedParameters: true`, and `noFallthroughCasesInSwitch: true`; CI runs `bun install --frozen-lockfile --ignore-scripts`, `bun audit --audit-level=high`, `tsc --noEmit` (`bun run lint`), `bun run test:ui-logic` (including Host-header and auth checks), and `vite build` (`bun run build`).
+  - *Wave 2 Hardening:* Enable `noUncheckedIndexedAccess: true` and `verbatimModuleSyntax: true` in `tsconfig.json`, and adopt **Biome** (or Oxlint + **ESLint** flat config with `typescript-eslint` `recommendedTypeChecked`) to catch floating promises, unsafe `any` flows, and React hook defects.
+- **Workflow & Mirror Hygiene:**
+  - Pin all GitHub Actions to full 40-character commit SHAs with minimal `permissions: contents: read`, maintain CodeQL (`python`, `javascript-typescript`, `actions`), roll out `zizmor` (`zizmorcore/zizmor-action`), and keep `wiki/*.md` byte-for-byte synced with `mail2mail.wiki`.
