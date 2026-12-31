@@ -101,3 +101,18 @@ To prevent regressions, the repositories share identical synthetic datasets cove
 * **Unicode & Modified UTF-7 Folders:** `&J5Yw-` (Japanese), `&AOQ-` (ä), nested sub-folders (`Inbox/Work/Projects/2026`).
 * **Corrupted Boundaries:** Missing `From ` separators, malformed dates (`Date: -0000`), folded headers with mixed tabs and spaces.
 * **Multipart Edge Cases:** Mixed alternative HTML/Plain, inline CID attachments, nested `.eml` attachments (`message/rfc822`), non-ASCII attachment filenames (RFC 2231 / RFC 2047).
+
+---
+
+## Language & CI Quality Standards
+
+`mail2mail` follows the organization multi-language baseline in [`TitanHold/.github/docs/LANGUAGE_STANDARDS.md`](https://github.com/TitanHold/.github/blob/main/docs/LANGUAGE_STANDARDS.md) across its Python conversion engine and TypeScript web interface:
+
+- **Python Conversion Engine (`pyproject.toml`, Python 3.10–3.13):**
+  - *Enforced CI Baseline:* Runs across an `ubuntu-latest` + `windows-latest` × Python `3.10`–`3.13` matrix executing `python -m py_compile` on all modules, editable `--no-deps` installation, `python -m pytest -v` (with automatic COM/MAPI stubs when `pywin32` is unavailable), and CLI entry-point checks (`mail2mail --help`).
+  - *Wave 1–3 Hardening:* Standardize `[tool.ruff]` (`ruff check` + `ruff format --check`) and `[tool.mypy]` (`strict = true`), add a deterministic `uv.lock` + **`pip-audit`** gate for Python dependencies, and expand **`hypothesis`** property-based tests for MIME, MBOX, Modified UTF-7, and checkpoint parsers.
+- **TypeScript Web UI & Server (React 19, Vite 8, Express 5):**
+  - *Enforced CI Baseline:* `tsconfig.json` enforces `strict: true`, `noUnusedLocals: true`, `noUnusedParameters: true`, and `noFallthroughCasesInSwitch: true`; CI runs `bun install --frozen-lockfile --ignore-scripts`, `bun audit --audit-level=high`, `tsc --noEmit` (`bun run lint`), `bun run test:ui-logic` (including Host-header and auth checks), and `vite build`.
+  - *Wave 2 Hardening:* Enable `noUncheckedIndexedAccess: true` and `verbatimModuleSyntax: true` in `tsconfig.json`, and adopt **Biome** (or Oxlint + **ESLint** flat config with `typescript-eslint` `recommendedTypeChecked`) to catch floating promises, unsafe `any` flows, and React hook defects.
+- **Workflow Security:**
+  - Maintain full 40-character SHA-pinned GitHub Actions, minimal `permissions: contents: read`, and CodeQL (`python`, `javascript-typescript`, `actions`), and roll out **`zizmor`** (`zizmorcore/zizmor-action`) in `.github/workflows/`.
