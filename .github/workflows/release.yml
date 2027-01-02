@@ -39,8 +39,6 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
-          cache: "pip"
-          cache-dependency-path: pyproject.toml
 
       - name: Verify Test Suite
         run: python -m unittest discover -s tests -v
@@ -49,11 +47,13 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
+          package-manager-cache: false
 
       - name: Set up Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: "1.4.4"
+          no-cache: true
 
       - name: Install JS Dependencies & Run Security/Logic Checks
         run: |
@@ -129,14 +129,27 @@ jobs:
           printf 'tag=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
-        with:
-          tag_name: ${{ steps.get_tag.outputs.tag }}
-          name: Mail2Mail ${{ steps.get_tag.outputs.tag }}
-          draft: ${{ github.event_name == 'workflow_dispatch' && inputs.draft == false && 'false' || 'true' }}
-          prerelease: ${{ github.event_name == 'workflow_dispatch' && inputs.prerelease == true }}
-          files: |
-            dist/mail2mail-python.tar.gz
-            dist/mail2mail-python.zip
-            dist/SHA256SUMS.txt
-          generate_release_notes: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.get_tag.outputs.tag }}
+          IS_DRAFT: ${{ github.event_name == 'workflow_dispatch' && inputs.draft == false && 'false' || 'true' }}
+          IS_PRERELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.prerelease == true && 'true' || 'false' }}
+        run: |
+          ASSETS=(dist/mail2mail-python.tar.gz dist/mail2mail-python.zip dist/SHA256SUMS.txt)
+          if EXISTING_DRAFT="$(gh release view "$TAG" --json isDraft --jq '.isDraft' 2>/dev/null)"; then
+            if [ "$EXISTING_DRAFT" = "true" ]; then
+              gh release upload "$TAG" "${ASSETS[@]}" --clobber
+            else
+              echo "::notice::Release '$TAG' is already published and immutable; skipping asset overwrite."
+            fi
+          else
+            args=(release create "$TAG" "${ASSETS[@]}" --title "Mail2Mail $TAG" --generate-notes)
+            if [ "$IS_DRAFT" = "true" ]; then
+              args+=(--draft)
+            fi
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              args+=(--prerelease)
+            fi
+            gh "${args[@]}"
+          fi
