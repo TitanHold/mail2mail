@@ -129,14 +129,27 @@ jobs:
           printf 'tag=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
-        with:
-          tag_name: ${{ steps.get_tag.outputs.tag }}
-          name: Mail2Mail ${{ steps.get_tag.outputs.tag }}
-          draft: ${{ github.event_name == 'workflow_dispatch' && inputs.draft == false && 'false' || 'true' }}
-          prerelease: ${{ github.event_name == 'workflow_dispatch' && inputs.prerelease == true }}
-          files: |
-            dist/mail2mail-python.tar.gz
-            dist/mail2mail-python.zip
-            dist/SHA256SUMS.txt
-          generate_release_notes: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.get_tag.outputs.tag }}
+          IS_DRAFT: ${{ github.event_name == 'workflow_dispatch' && inputs.draft == false && 'false' || 'true' }}
+          IS_PRERELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.prerelease == true && 'true' || 'false' }}
+        run: |
+          ASSETS=(dist/mail2mail-python.tar.gz dist/mail2mail-python.zip dist/SHA256SUMS.txt)
+          if EXISTING_DRAFT="$(gh release view "$TAG" --json isDraft --jq '.isDraft' 2>/dev/null)"; then
+            if [ "$EXISTING_DRAFT" = "true" ]; then
+              gh release upload "$TAG" "${ASSETS[@]}" --clobber
+            else
+              echo "::notice::Release '$TAG' is already published and immutable; skipping asset overwrite."
+            fi
+          else
+            args=(release create "$TAG" "${ASSETS[@]}" --title "Mail2Mail $TAG" --generate-notes)
+            if [ "$IS_DRAFT" = "true" ]; then
+              args+=(--draft)
+            fi
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              args+=(--prerelease)
+            fi
+            gh "${args[@]}"
+          fi
